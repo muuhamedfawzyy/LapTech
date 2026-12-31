@@ -487,7 +487,7 @@ function reviewScannedInvoice(parsed, thumb, rawText, errorMsg) {
         const existing = matchByName(newSupName, suppliers);
         if (existing && normalizeName(existing.name) === normalizeName(newSupName)) supplierId = existing.id;
         else {
-          const sup = { id: uid(), name: newSupName, phone: '', address: '', note: '', createdAt: nowISO() };
+          const sup = { id: uid(), name: newSupName, phone: '', phones: [], address: '', note: '', createdAt: nowISO() };
           S.suppliers.push(sup);
           supplierId = sup.id;
           logActivity(S, currentUser, 'الموردون', 'إضافة مورد من فاتورة مصورة', newSupName);
@@ -759,9 +759,11 @@ function importMigration(state, user, data) {
   for (const s of data.suppliers || []) {
     let sup = state.suppliers.find((x) => !x.deletedAt && x.name === s.name);
     if (!sup) {
-      sup = { id: uid(), name: s.name || 'مورد', phone: s.phone || '', address: s.address || '', note: s.note || '', createdAt: nowISO() };
+      sup = { id: uid(), name: s.name || 'مورد', phone: '', phones: [], address: s.address || '', note: s.note || '', createdAt: nowISO() };
       state.suppliers.push(sup); report.suppliers++;
     }
+    migrateSupplierPhones(sup);
+    for (const ph of normalizeSupplierPhones([s.phone, ...(Array.isArray(s.phones) ? s.phones : [])])) if (ph.length >= 10) addSupplierPhone(sup, ph); // رقم ناقص في ملف قديم لا يوقف الاستيراد
     if (s.id) supplierMap[s.id] = sup.id;
     supplierMap[s.name] = sup.id;
   }
@@ -858,6 +860,7 @@ function importBackup(state, user, text) {
   if (data.format !== 'fawzy-laptop-system-backup' || !data.state) throw new Error('ليست نسخة احتياطية صالحة من هذا النظام');
   const fresh = emptyState();
   for (const k of Object.keys(fresh)) if (data.state[k] != null) state[k] = data.state[k];
+  migrateStateSupplierPhones(state);
   logActivity(state, user, 'النظام', 'استعادة نسخة احتياطية', data.exportedAt || '');
   return true;
 }
@@ -1020,6 +1023,54 @@ function normalizeWhatsAppPhone(phone) {
 }
 /* ---------- أرقام الموردين واستيراد جهات الاتصال ---------- */
 function normalizeSupplierPhone(phone) { return normalizeWhatsAppPhone(phone); }
+/* أرقام متعددة للمورد: phones مصفوفة مطبّعة بلا تكرار، وphone يبقى الرقم الأول
+   توافقًا مع أي كود قديم يقرأه. البيانات القديمة فيها phone فقط فتُرحَّل تلقائيًا. */
+function normalizeSupplierPhones(list) {
+  const raw = Array.isArray(list) ? list : (list == null || list === '' ? [] : [list]);
+  const out = [];
+  for (const item of raw) {
+    const phone = normalizeSupplierPhone(item == null ? '' : item);
+    if (phone && !out.includes(phone)) out.push(phone);
+  }
+  return out;
+}
+function supplierPhones(sup) {
+  if (!sup) return [];
+  // الرقم القديم أولًا حتى يبقى phone هو الأول دائمًا، ثم بقية المصفوفة
+  return normalizeSupplierPhones([sup.phone, ...(Array.isArray(sup.phones) ? sup.phones : [])]);
+}
+function migrateSupplierPhones(sup) {
+  if (!sup) return sup;
+  sup.phones = supplierPhones(sup);
+  sup.phone = sup.phones[0] || '';
+  return sup;
+}
+function migrateStateSupplierPhones(state) {
+  for (const sup of (state && state.suppliers) || []) migrateSupplierPhones(sup);
+  return state;
+}
+function validateSupplierPhones(list) {
+  const raw = Array.isArray(list) ? list : [list];
+  for (const item of raw) {
+    if (item == null || String(item).trim() === '') continue;
+    if (normalizeSupplierPhone(item).length < 10) throw new Error('رقم الهاتف غير مكتمل: ' + String(item).trim());
+  }
+  return normalizeSupplierPhones(raw);
+}
+function setSupplierPhones(sup, list) {
+  sup.phones = validateSupplierPhones(list);
+  sup.phone = sup.phones[0] || '';
+  return sup.phones;
+}
+function addSupplierPhone(sup, phone) {
+  const normalized = validateSupplierPhones([phone])[0] || '';
+  if (!normalized) return false;
+  migrateSupplierPhones(sup);
+  if (sup.phones.includes(normalized)) return false;
+  sup.phones.push(normalized);
+  sup.phone = sup.phones[0] || '';
+  return true;
+}
 function decodeVCardValue(value, params) {
   let v = String(value || '').trim();
   if (/ENCODING=QUOTED-PRINTABLE/i.test(params || '')) {
@@ -1063,19 +1114,29 @@ function parseVCard(text) {
   return contacts;
 }
 function markDuplicateContacts(contacts, suppliers) {
-  const existingPhones = new Set((suppliers || []).filter((s) => !s.deletedAt && s.phone)
-    .map((s) => normalizeSupplierPhone(s.phone)));
-  const existingNames = new Set((suppliers || []).filter((s) => !s.deletedAt && s.name)
-    .map((s) => normalizeName(s.name)));
+  const live = (suppliers || []).filter((x) => x && !x.deletedAt);
+  const byPhone = new Map(), byName = new Map();
+  for (const sup of live) {
+    for (const phone of supplierPhones(sup)) if (!byPhone.has(phone)) byPhone.set(phone, sup);
+    const key = normalizeName(sup.name || '');
+    if (key && !byName.has(key)) byName.set(key, sup);
+  }
   const seenPhones = new Set(), seenNames = new Set();
   return (contacts || []).map((c) => {
     const phone = normalizeSupplierPhone(c.phone || '');
-    const nameKey = normalizeName(c.name || '');
-    const duplicate = Boolean((phone && (existingPhones.has(phone) || seenPhones.has(phone))) ||
-      (nameKey && (existingNames.has(nameKey) || seenNames.has(nameKey))));
+    const name = String(c.name || '').trim();
+    const nameKey = normalizeName(name);
+    const phoneOwner = phone ? byPhone.get(phone) : null;
+    const nameOwner = nameKey ? byName.get(nameKey) : null;
+    let status = 'new', duplicate = false;
+    if (phone && (phoneOwner || seenPhones.has(phone))) { status = 'duplicate-phone'; duplicate = true; }
+    else if (nameOwner) status = 'add-to-existing'; // اسم موجود ورقم جديد: يُضاف الرقم لنفس المورد
+    else if (nameKey && seenNames.has(nameKey)) status = 'add-to-imported'; // رقم إضافي لنفس جهة الاتصال في القائمة
     if (phone) seenPhones.add(phone);
     if (nameKey) seenNames.add(nameKey);
-    return { name: String(c.name || '').trim(), phone, duplicate };
+    return { name, phone, duplicate, status,
+      existingSupplierId: (phoneOwner || nameOwner) ? (phoneOwner || nameOwner).id : null,
+      existingSupplierName: (phoneOwner || nameOwner) ? (phoneOwner || nameOwner).name : '' };
   }).filter((c) => c.name);
 }
 function invoiceWhatsAppText(inv, shopName, currency) {
@@ -1106,7 +1167,9 @@ const Core = { r2, uid, emptyState, ROLES, PERMISSIONS, PERMISSION_LABELS, can, 
   createSalesOrder, confirmSalesOrder, cancelSalesOrder, deliverSalesOrder,
   addCashMove, cashBalance, salesReport, toCSV, validateMigration, importMigration,
   exportBackup, importBackup, normalizeDigits, normalizeName, matchByName, parseInvoiceText, normalizeWhatsAppPhone, invoiceWhatsAppText,
-  normalizeSupplierPhone, parseVCard, markDuplicateContacts };
+  normalizeSupplierPhone, normalizeSupplierPhones, supplierPhones, migrateSupplierPhones,
+  migrateStateSupplierPhones, validateSupplierPhones, setSupplierPhones, addSupplierPhone,
+  parseVCard, markDuplicateContacts };
 if (typeof module !== 'undefined' && module.exports) module.exports = Core;
 
 /* ============================================================
@@ -1162,10 +1225,10 @@ async function loadState() {
   try {
     await DB.open();
     const saved = await DB.get('state');
-    if (saved && saved.version) { S = Object.assign(emptyState(), saved); return; }
+    if (saved && saved.version) { S = migrateStateSupplierPhones(Object.assign(emptyState(), saved)); return; }
   } catch (e) { /* أول تشغيل */ }
   const ls = localStorage.getItem('fls-state');
-  if (ls) { try { S = Object.assign(emptyState(), JSON.parse(ls)); } catch (e) {} }
+  if (ls) { try { S = migrateStateSupplierPhones(Object.assign(emptyState(), JSON.parse(ls))); } catch (e) {} }
 }
 setInterval(() => { try { localStorage.setItem('fls-state', JSON.stringify(S)); } catch (e) {} }, 4000);
 
@@ -1262,7 +1325,7 @@ async function applyRemoteState(remote) {
   try { parsed = JSON.parse(remote.json); } catch (e) { return; }
   if (!parsed || !Array.isArray(parsed.users) || !parsed.users.length) return;
   await backupBeforeCloudReplace();
-  S = Object.assign(emptyState(), parsed);
+  S = migrateStateSupplierPhones(Object.assign(emptyState(), parsed));
   await DB.set('state', JSON.parse(JSON.stringify(S)));
   try { localStorage.setItem('fls-state', JSON.stringify(S)); } catch (e) {}
   setSyncMeta(Number(remote.version) || 0, Number(remote.updatedAt) || 0);
@@ -1953,12 +2016,12 @@ function viewSuppliers(root) {
     '<button class="btn green" data-act="import-phone-contacts">📇 استيراد من جهات اتصال الهاتف</button>' +
     '<button class="btn ghost" data-act="import-vcard">📁 استيراد ملف جهات اتصال (.vcf)</button>' +
     '<input type="file" id="vcard-file" accept=".vcf,text/vcard,text/x-vcard" style="display:none"></div>' +
-    (rows.length ? '<div class="card tblwrap"><table><thead><tr><th>المحل / المورد</th><th>هاتف</th><th>بضاعته المتبقية عندنا</th><th>مستحق له</th><th>إجراءات</th></tr></thead><tbody>' +
+    (rows.length ? '<div class="card tblwrap"><table><thead><tr><th>المحل / المورد</th><th>أرقام الهاتف / واتساب</th><th>بضاعته المتبقية عندنا</th><th>مستحق له</th><th>إجراءات</th></tr></thead><tbody>' +
       rows.map((s) => { const st = supplierStatement(S, s.id);
         const units = st.items.reduce((x, i) => x + i.remaining, 0);
-        const phone = s.phone ? normalizeSupplierPhone(s.phone) : '';
+        const phones = supplierPhones(s);
         return '<tr><td><strong>' + esc(s.name) + '</strong>' + (s.address ? '<br><small class="muted">' + esc(s.address) + '</small>' : '') + '</td>' +
-        '<td>' + (phone ? '<span dir="ltr">' + esc(phone) + '</span> <a class="btn green small" target="_blank" rel="noopener" href="https://wa.me/' + phone + '">واتساب</a>' : '—') + '</td><td>' + units + ' قطعة</td>' +
+        '<td>' + (phones.length ? phones.map((phone) => '<div class="row" style="margin:2px 0"><span dir="ltr">' + esc(phone) + '</span> <a class="btn green small" target="_blank" rel="noopener" href="https://wa.me/' + phone + '">واتساب</a></div>').join('') : '—') + '</td><td>' + units + ' قطعة</td>' +
         '<td class="money ' + (st.balance > 0 ? 'neg' : 'pos') + '">' + money(st.balance) + '</td>' +
         '<td><div class="row"><button class="btn ghost small" data-act="supplier-stmt" data-id="' + s.id + '">كشف حساب</button>' +
         '<button class="btn green small" data-act="supplier-pay" data-id="' + s.id + '">دفع</button>' +
@@ -1979,48 +2042,99 @@ function viewSuppliers(root) {
   };
 }
 function supplierForm(sup) {
+  const initialPhones = sup ? supplierPhones(sup) : [];
+  if (!initialPhones.length) initialPhones.push('');
+  const phoneRow = (value) => '<div class="row supplier-phone-row" style="margin-bottom:6px">' +
+    '<input class="supplier-phone" type="tel" dir="ltr" inputmode="tel" autocomplete="tel" placeholder="01xxxxxxxxx" value="' + esc(value) + '" style="flex:1">' +
+    '<button type="button" class="btn danger small supplier-phone-remove" title="حذف هذا الرقم">✕</button></div>';
   openModal(sup ? 'تعديل مورد' : 'محل مورد جديد',
     field('اسم المحل / المورد', 'name', sup ? sup.name : '', 'text', 'required') +
-    '<div class="grid g2">' + field('رقم الهاتف / واتساب', 'phone', sup && sup.phone ? normalizeSupplierPhone(sup.phone) : '', 'tel', 'dir="ltr" inputmode="tel" autocomplete="tel" placeholder="01xxxxxxxxx"') + field('العنوان', 'address', sup ? sup.address : '') + '</div>' +
+    '<div class="field"><label>أرقام الهاتف / واتساب</label><div id="supplier-phones">' +
+      initialPhones.map(phoneRow).join('') + '</div>' +
+      '<button type="button" class="btn ghost small" id="supplier-phone-add">+ إضافة رقم</button></div>' +
+    field('العنوان', 'address', sup ? sup.address : '') +
     field('ملاحظة', 'note', sup ? sup.note : ''),
-    async (d) => {
-      d.phone = d.phone ? normalizeSupplierPhone(d.phone) : '';
-      if (d.phone && d.phone.length < 10) throw new Error('رقم الهاتف غير مكتمل');
-      if (sup) Object.assign(sup, d);
-      else S.suppliers.push({ id: uid(), ...d, createdAt: nowISO() });
+    async (d, form) => {
+      const rawPhones = [...form.querySelectorAll('.supplier-phone')].map((input) => input.value);
+      const phones = validateSupplierPhones(rawPhones); // يرمي خطأ عربيًا إن كان أي رقم ناقصًا
+      const data = { name: d.name, address: d.address, note: d.note, phones, phone: phones[0] || '' };
+      if (sup) Object.assign(sup, data);
+      else S.suppliers.push({ id: uid(), ...data, createdAt: nowISO() });
       logActivity(S, currentUser, 'الموردون', sup ? 'تعديل مورد' : 'إضافة مورد', d.name);
       toast('تم الحفظ');
-    });
+    },
+    { onOpen: (form) => {
+      const box = form.querySelector('#supplier-phones');
+      const wireRemove = () => box.querySelectorAll('.supplier-phone-remove').forEach((btn) => {
+        btn.onclick = () => {
+          const rows = box.querySelectorAll('.supplier-phone-row');
+          if (rows.length <= 1) { btn.closest('.supplier-phone-row').querySelector('.supplier-phone').value = ''; return; }
+          btn.closest('.supplier-phone-row').remove();
+        };
+      });
+      wireRemove();
+      form.querySelector('#supplier-phone-add').onclick = () => {
+        box.insertAdjacentHTML('beforeend', phoneRow(''));
+        wireRemove();
+        const inputs = box.querySelectorAll('.supplier-phone');
+        inputs[inputs.length - 1].focus();
+      };
+    } });
 }
 function reviewSupplierContacts(contacts) {
   const marked = markDuplicateContacts(contacts, S.suppliers);
   if (!marked.length) { toast('لا جهات اتصال لإضافتها', true); return; }
   const dupCount = marked.filter((c) => c.duplicate).length;
+  const statusHTML = (c) => c.status === 'duplicate-phone' ? '<span class="pill amber">الرقم موجود بالفعل</span>'
+    : c.status === 'add-to-existing' ? '<span class="pill green">إضافة الرقم إلى: ' + esc(c.existingSupplierName) + '</span>'
+    : c.status === 'add-to-imported' ? '<span class="pill green">رقم إضافي لنفس المورد</span>'
+    : '<span class="pill green">جديد</span>';
   openModal('مراجعة جهات الاتصال قبل إضافتها كموردين',
-    '<p class="small muted">علّم على من تريد إضافته. المكرر بالاسم أو الرقم معطّل تلقائيًا' +
-    (dupCount ? ' (' + dupCount + ' مكرر)' : '') + '. يمكنك تعديل الاسم أو الرقم قبل الحفظ.</p>' +
+    '<p class="small muted">علّم على من تريد إضافته. الرقم الموجود بالفعل معطّل تلقائيًا' +
+    (dupCount ? ' (' + dupCount + ' رقم مكرر)' : '') +
+    '، وإن طابق الاسم موردًا موجودًا برقم جديد يُضاف الرقم إليه بدل إنشاء مورد مكرر. يمكنك تعديل الاسم أو الرقم قبل الحفظ.</p>' +
     '<div class="tblwrap"><table><thead><tr><th>إضافة</th><th>الاسم كما هو مسجل</th><th>رقم الهاتف</th><th>الحالة</th></tr></thead><tbody>' +
     marked.map((c, i) => '<tr><td><input type="checkbox" class="contact-pick" data-i="' + i + '"' +
       (c.duplicate ? ' disabled' : ' checked') + ' style="width:auto"></td>' +
       '<td><input class="contact-name" data-i="' + i + '" value="' + esc(c.name) + '"' + (c.duplicate ? ' disabled' : '') + '></td>' +
       '<td><input class="contact-phone" data-i="' + i + '" dir="ltr" inputmode="tel" value="' + esc(c.phone) + '"' + (c.duplicate ? ' disabled' : '') + '></td>' +
-      '<td>' + (c.duplicate ? '<span class="pill amber">موجود بالفعل</span>' : '<span class="pill green">جديد</span>') + '</td></tr>').join('') +
+      '<td>' + statusHTML(c) + '</td></tr>').join('') +
     '</tbody></table></div>',
     async (d, form) => {
-      let added = 0, skipped = 0;
+      let added = 0, addedPhones = 0, skipped = 0;
+      const createdByName = new Map(); // موردون أُنشئوا في هذا الاستيراد لاستقبال أرقامهم الإضافية
       for (const box of form.querySelectorAll('.contact-pick:checked')) {
         const i = box.dataset.i;
         const name = form.querySelector('.contact-name[data-i="' + i + '"]').value.trim();
-        const phone = normalizeSupplierPhone(form.querySelector('.contact-phone[data-i="' + i + '"]').value);
+        const rawPhone = form.querySelector('.contact-phone[data-i="' + i + '"]').value;
         if (!name) { skipped++; continue; }
+        const phone = rawPhone.trim() ? validateSupplierPhones([rawPhone])[0] : '';
+        // إعادة الفحص بعد أي تعديل يدوي في المراجعة
         const again = markDuplicateContacts([{ name, phone }], S.suppliers)[0];
         if (again && again.duplicate) { skipped++; continue; }
-        S.suppliers.push({ id: uid(), name, phone, address: '', note: 'مستورد من جهات الاتصال', createdAt: nowISO() });
+        const existing = S.suppliers.find((x) => !x.deletedAt && normalizeName(x.name) === normalizeName(name));
+        if (existing) {
+          if (phone && addSupplierPhone(existing, phone)) addedPhones++;
+          else skipped++;
+          continue;
+        }
+        const created = createdByName.get(normalizeName(name));
+        if (created) {
+          if (phone && addSupplierPhone(created, phone)) addedPhones++;
+          else skipped++;
+          continue;
+        }
+        const sup = { id: uid(), name, phone: '', phones: [], address: '', note: 'مستورد من جهات الاتصال', createdAt: nowISO() };
+        if (phone) addSupplierPhone(sup, phone);
+        S.suppliers.push(sup);
+        createdByName.set(normalizeName(name), sup);
         added++;
       }
-      if (!added) throw new Error('لم تختر جهة اتصال جديدة لإضافتها');
-      logActivity(S, currentUser, 'الموردون', 'استيراد موردين من جهات الاتصال', added + ' مورد');
-      toast('تمت إضافة ' + added + ' مورد' + (skipped ? ' وتخطي ' + skipped : ''));
+      if (!added && !addedPhones) throw new Error('لم تختر جهة اتصال جديدة لإضافتها');
+      logActivity(S, currentUser, 'الموردون', 'استيراد موردين من جهات الاتصال',
+        added + ' مورد جديد، ' + addedPhones + ' رقم أُضيف لمورد موجود');
+      toast('تمت إضافة ' + added + ' مورد' + (addedPhones ? ' و' + addedPhones + ' رقم لموردين موجودين' : '') +
+        (skipped ? ' وتخطي ' + skipped : ''));
     }, { wide: true, submitText: 'إضافة المختارين' });
 }
 async function importPhoneContacts() {
@@ -2961,8 +3075,8 @@ document.addEventListener('click', (e) => {
         download('customers.csv', toCSV([['الاسم','هاتف','عنوان','رصيد مستحق'],
           ...S.customers.filter((c) => !c.deletedAt).map((c) => [c.name, c.phone, c.address, customerBalance(S, c.id)])]), 'text/csv;charset=utf-8'); break;
       case 'csv-suppliers':
-        download('suppliers.csv', toCSV([['المورد','هاتف','مستحق له'],
-          ...S.suppliers.filter((s) => !s.deletedAt).map((s) => [s.name, s.phone, supplierOwed(S, s.id)])]), 'text/csv;charset=utf-8'); break;
+        download('suppliers.csv', toCSV([['المورد','أرقام الهاتف','مستحق له'],
+          ...S.suppliers.filter((s) => !s.deletedAt).map((s) => [s.name, supplierPhones(s).join(' / '), supplierOwed(S, s.id)])]), 'text/csv;charset=utf-8'); break;
     }
   } catch (err) { toast(err.message, true); }
 });
@@ -2988,7 +3102,7 @@ document.addEventListener('keydown', (e) => {
     if (user) currentUser = user;
   }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js?v=10').catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=11').catch(() => {});
   }
   if (cloudEnabled) {
     $('#app').innerHTML = '<div class="authwrap"><div class="card authcard"><div class="logo">F</div>' +
