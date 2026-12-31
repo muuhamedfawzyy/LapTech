@@ -1018,6 +1018,66 @@ function normalizeWhatsAppPhone(phone) {
   else if (digits.length === 10 && digits.startsWith('1')) digits = '20' + digits;
   return digits;
 }
+/* ---------- أرقام الموردين واستيراد جهات الاتصال ---------- */
+function normalizeSupplierPhone(phone) { return normalizeWhatsAppPhone(phone); }
+function decodeVCardValue(value, params) {
+  let v = String(value || '').trim();
+  if (/ENCODING=QUOTED-PRINTABLE/i.test(params || '')) {
+    const bytes = [];
+    const raw = v.replace(/_/g, ' ');
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === '=' && /^[0-9A-Fa-f]{2}$/.test(raw.slice(i + 1, i + 3))) {
+        bytes.push(parseInt(raw.slice(i + 1, i + 3), 16)); i += 2;
+      } else bytes.push(raw.charCodeAt(i) & 0xff);
+    }
+    try { v = new TextDecoder('utf-8').decode(new Uint8Array(bytes)); } catch (e) { /* أبقِ النص كما هو */ }
+  }
+  return v.replace(/\\n/gi, ' ').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\').trim();
+}
+function parseVCard(text) {
+  const unfolded = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n[ \t]/g, '');
+  const contacts = [];
+  for (const block of unfolded.split(/BEGIN:VCARD/i).slice(1)) {
+    const body = block.split(/END:VCARD/i)[0];
+    let name = '', fallbackName = '';
+    const tels = [];
+    for (const line of body.split('\n')) {
+      const idx = line.indexOf(':');
+      if (idx < 0) continue;
+      const left = line.slice(0, idx), value = line.slice(idx + 1);
+      const key = left.split(';')[0].split('.').pop().toUpperCase();
+      if (key === 'FN') name = decodeVCardValue(value, left);
+      else if (key === 'N' && !fallbackName) {
+        const parts = decodeVCardValue(value, left).split(';').map((p) => p.trim()).filter(Boolean);
+        fallbackName = parts.length > 1 ? (parts[1] + ' ' + parts[0]).trim() : (parts[0] || '');
+      } else if (key === 'TEL') {
+        const tel = decodeVCardValue(value, left).replace(/^tel:/i, '');
+        if (tel) tels.push(tel);
+      }
+    }
+    const finalName = name || fallbackName;
+    if (!finalName) continue;
+    if (!tels.length) contacts.push({ name: finalName, phone: '' });
+    else for (const tel of tels) contacts.push({ name: finalName, phone: normalizeSupplierPhone(tel) });
+  }
+  return contacts;
+}
+function markDuplicateContacts(contacts, suppliers) {
+  const existingPhones = new Set((suppliers || []).filter((s) => !s.deletedAt && s.phone)
+    .map((s) => normalizeSupplierPhone(s.phone)));
+  const existingNames = new Set((suppliers || []).filter((s) => !s.deletedAt && s.name)
+    .map((s) => normalizeName(s.name)));
+  const seenPhones = new Set(), seenNames = new Set();
+  return (contacts || []).map((c) => {
+    const phone = normalizeSupplierPhone(c.phone || '');
+    const nameKey = normalizeName(c.name || '');
+    const duplicate = Boolean((phone && (existingPhones.has(phone) || seenPhones.has(phone))) ||
+      (nameKey && (existingNames.has(nameKey) || seenNames.has(nameKey))));
+    if (phone) seenPhones.add(phone);
+    if (nameKey) seenNames.add(nameKey);
+    return { name: String(c.name || '').trim(), phone, duplicate };
+  }).filter((c) => c.name);
+}
 function invoiceWhatsAppText(inv, shopName, currency) {
   const cur = currency || 'ج.م';
   const fmt = (n) => r2(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -1045,7 +1105,8 @@ const Core = { r2, uid, emptyState, ROLES, PERMISSIONS, PERMISSION_LABELS, can, 
   createPurchaseOrder, receivePurchaseOrder, cancelPurchaseOrder, purchaseReturn,
   createSalesOrder, confirmSalesOrder, cancelSalesOrder, deliverSalesOrder,
   addCashMove, cashBalance, salesReport, toCSV, validateMigration, importMigration,
-  exportBackup, importBackup, normalizeDigits, normalizeName, matchByName, parseInvoiceText, normalizeWhatsAppPhone, invoiceWhatsAppText };
+  exportBackup, importBackup, normalizeDigits, normalizeName, matchByName, parseInvoiceText, normalizeWhatsAppPhone, invoiceWhatsAppText,
+  normalizeSupplierPhone, parseVCard, markDuplicateContacts };
 if (typeof module !== 'undefined' && module.exports) module.exports = Core;
 
 /* ============================================================
@@ -1888,31 +1949,113 @@ function deliverSO(soId) {
 function viewSuppliers(root) {
   const list = S.suppliers.filter((s) => !s.deletedAt);
   const { rows, pages } = paginate(list);
-  root.innerHTML = '<div class="toolbar"><button class="btn" data-act="new-supplier">🏪 محل مورد جديد</button></div>' +
+  root.innerHTML = '<div class="toolbar"><button class="btn" data-act="new-supplier">🏪 محل مورد جديد</button>' +
+    '<button class="btn green" data-act="import-phone-contacts">📇 استيراد من جهات اتصال الهاتف</button>' +
+    '<button class="btn ghost" data-act="import-vcard">📁 استيراد ملف جهات اتصال (.vcf)</button>' +
+    '<input type="file" id="vcard-file" accept=".vcf,text/vcard,text/x-vcard" style="display:none"></div>' +
     (rows.length ? '<div class="card tblwrap"><table><thead><tr><th>المحل / المورد</th><th>هاتف</th><th>بضاعته المتبقية عندنا</th><th>مستحق له</th><th>إجراءات</th></tr></thead><tbody>' +
       rows.map((s) => { const st = supplierStatement(S, s.id);
         const units = st.items.reduce((x, i) => x + i.remaining, 0);
+        const phone = s.phone ? normalizeSupplierPhone(s.phone) : '';
         return '<tr><td><strong>' + esc(s.name) + '</strong>' + (s.address ? '<br><small class="muted">' + esc(s.address) + '</small>' : '') + '</td>' +
-        '<td>' + esc(s.phone || '—') + '</td><td>' + units + ' قطعة</td>' +
+        '<td>' + (phone ? '<span dir="ltr">' + esc(phone) + '</span> <a class="btn green small" target="_blank" rel="noopener" href="https://wa.me/' + phone + '">واتساب</a>' : '—') + '</td><td>' + units + ' قطعة</td>' +
         '<td class="money ' + (st.balance > 0 ? 'neg' : 'pos') + '">' + money(st.balance) + '</td>' +
         '<td><div class="row"><button class="btn ghost small" data-act="supplier-stmt" data-id="' + s.id + '">كشف حساب</button>' +
         '<button class="btn green small" data-act="supplier-pay" data-id="' + s.id + '">دفع</button>' +
         '<button class="btn ghost small" data-act="edit-supplier" data-id="' + s.id + '">تعديل</button>' +
         '<button class="btn danger small" data-act="del-supplier" data-id="' + s.id + '">حذف</button></div></td></tr>'; }).join('') +
       '</tbody></table></div>' + pagerHTML(pages)
-    : '<div class="card empty"><div class="big">🏪</div>لا محلات موردة بعد — أضف المحلات التي تأخذ منها بضاعة وتبيعها</div>');
+    : '<div class="card empty"><div class="big">🏪</div>لا محلات موردة بعد — أضف المحلات التي تأخذ منها بضاعة وتبيعها، أو استوردها من جهات اتصال هاتفك</div>');
+  const vcf = $('#vcard-file', root);
+  if (vcf) vcf.onchange = async () => {
+    const file = vcf.files && vcf.files[0];
+    vcf.value = '';
+    if (!file) return;
+    try {
+      const contacts = parseVCard(await file.text());
+      if (!contacts.length) { toast('لم أجد جهات اتصال صالحة في هذا الملف', true); return; }
+      reviewSupplierContacts(contacts);
+    } catch (e) { toast('تعذر قراءة ملف جهات الاتصال', true); }
+  };
 }
 function supplierForm(sup) {
   openModal(sup ? 'تعديل مورد' : 'محل مورد جديد',
     field('اسم المحل / المورد', 'name', sup ? sup.name : '', 'text', 'required') +
-    '<div class="grid g2">' + field('الهاتف', 'phone', sup ? sup.phone : '', 'tel') + field('العنوان', 'address', sup ? sup.address : '') + '</div>' +
+    '<div class="grid g2">' + field('رقم الهاتف / واتساب', 'phone', sup && sup.phone ? normalizeSupplierPhone(sup.phone) : '', 'tel', 'dir="ltr" inputmode="tel" autocomplete="tel" placeholder="01xxxxxxxxx"') + field('العنوان', 'address', sup ? sup.address : '') + '</div>' +
     field('ملاحظة', 'note', sup ? sup.note : ''),
     async (d) => {
+      d.phone = d.phone ? normalizeSupplierPhone(d.phone) : '';
+      if (d.phone && d.phone.length < 10) throw new Error('رقم الهاتف غير مكتمل');
       if (sup) Object.assign(sup, d);
       else S.suppliers.push({ id: uid(), ...d, createdAt: nowISO() });
       logActivity(S, currentUser, 'الموردون', sup ? 'تعديل مورد' : 'إضافة مورد', d.name);
       toast('تم الحفظ');
     });
+}
+function reviewSupplierContacts(contacts) {
+  const marked = markDuplicateContacts(contacts, S.suppliers);
+  if (!marked.length) { toast('لا جهات اتصال لإضافتها', true); return; }
+  const dupCount = marked.filter((c) => c.duplicate).length;
+  openModal('مراجعة جهات الاتصال قبل إضافتها كموردين',
+    '<p class="small muted">علّم على من تريد إضافته. المكرر بالاسم أو الرقم معطّل تلقائيًا' +
+    (dupCount ? ' (' + dupCount + ' مكرر)' : '') + '. يمكنك تعديل الاسم أو الرقم قبل الحفظ.</p>' +
+    '<div class="tblwrap"><table><thead><tr><th>إضافة</th><th>الاسم كما هو مسجل</th><th>رقم الهاتف</th><th>الحالة</th></tr></thead><tbody>' +
+    marked.map((c, i) => '<tr><td><input type="checkbox" class="contact-pick" data-i="' + i + '"' +
+      (c.duplicate ? ' disabled' : ' checked') + ' style="width:auto"></td>' +
+      '<td><input class="contact-name" data-i="' + i + '" value="' + esc(c.name) + '"' + (c.duplicate ? ' disabled' : '') + '></td>' +
+      '<td><input class="contact-phone" data-i="' + i + '" dir="ltr" inputmode="tel" value="' + esc(c.phone) + '"' + (c.duplicate ? ' disabled' : '') + '></td>' +
+      '<td>' + (c.duplicate ? '<span class="pill amber">موجود بالفعل</span>' : '<span class="pill green">جديد</span>') + '</td></tr>').join('') +
+    '</tbody></table></div>',
+    async (d, form) => {
+      let added = 0, skipped = 0;
+      for (const box of form.querySelectorAll('.contact-pick:checked')) {
+        const i = box.dataset.i;
+        const name = form.querySelector('.contact-name[data-i="' + i + '"]').value.trim();
+        const phone = normalizeSupplierPhone(form.querySelector('.contact-phone[data-i="' + i + '"]').value);
+        if (!name) { skipped++; continue; }
+        const again = markDuplicateContacts([{ name, phone }], S.suppliers)[0];
+        if (again && again.duplicate) { skipped++; continue; }
+        S.suppliers.push({ id: uid(), name, phone, address: '', note: 'مستورد من جهات الاتصال', createdAt: nowISO() });
+        added++;
+      }
+      if (!added) throw new Error('لم تختر جهة اتصال جديدة لإضافتها');
+      logActivity(S, currentUser, 'الموردون', 'استيراد موردين من جهات الاتصال', added + ' مورد');
+      toast('تمت إضافة ' + added + ' مورد' + (skipped ? ' وتخطي ' + skipped : ''));
+    }, { wide: true, submitText: 'إضافة المختارين' });
+}
+async function importPhoneContacts() {
+  if (navigator.contacts && typeof navigator.contacts.select === 'function') {
+    try {
+      const picked = await navigator.contacts.select(['name', 'tel'], { multiple: true });
+      const contacts = [];
+      for (const c of picked || []) {
+        const name = (c.name && c.name[0]) || '';
+        const tels = (c.tel && c.tel.length) ? c.tel : [''];
+        for (const tel of tels) if (name) contacts.push({ name, phone: tel });
+      }
+      if (!contacts.length) { toast('لم تختر أي جهة اتصال'); return; }
+      reviewSupplierContacts(contacts);
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      toast('تعذر فتح جهات اتصال الهاتف — جرّب ملف .vcf أو الإضافة اليدوية', true);
+    }
+    return;
+  }
+  openModal('استيراد جهات الاتصال',
+    '<p>اختيار جهات الاتصال مباشرة من الهاتف يعمل على متصفح كروم في أندرويد، ولا يتيحه آيفون أو الكمبيوتر.</p>' +
+    '<p class="small muted">البديل: صدّر جهات الاتصال من هاتفك في ملف <span dir="ltr">.vcf</span> واستورده هنا، أو أضف المورد يدويًا باسمه ورقمه.</p>' +
+    '<div class="row"><button type="button" class="btn" id="contacts-vcf">📁 اختيار ملف .vcf</button>' +
+    '<button type="button" class="btn ghost" id="contacts-manual">إضافة مورد يدويًا</button></div>',
+    async () => true,
+    { submitText: 'إغلاق', onOpen: (form) => {
+      form.querySelector('#contacts-vcf').onclick = () => {
+        $('#modal-root').innerHTML = '';
+        view = 'suppliers'; render();
+        const input = $('#vcard-file');
+        if (input) input.click();
+      };
+      form.querySelector('#contacts-manual').onclick = () => supplierForm(null);
+    } });
 }
 function supplierStatementModal(supId) {
   const sup = supplierById(S, supId);
@@ -2662,6 +2805,8 @@ document.addEventListener('click', (e) => {
       case 'cancel-so': confirmDialog('إلغاء أمر بيع', 'سيُحرر الحجز ولن يتغير المخزون. متأكد؟', async () => {
         cancelSalesOrder(S, currentUser, id); toast('تم إلغاء أمر البيع'); }, true); break;
       case 'new-supplier': supplierForm(null); break;
+      case 'import-phone-contacts': importPhoneContacts(); break;
+      case 'import-vcard': { const input = $('#vcard-file'); if (input) input.click(); break; }
       case 'edit-supplier': supplierForm(supplierById(S, id)); break;
       case 'del-supplier': softDelete('suppliers', 'مورد'); break;
       case 'supplier-stmt': supplierStatementModal(id); break;
@@ -2843,7 +2988,7 @@ document.addEventListener('keydown', (e) => {
     if (user) currentUser = user;
   }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js?v=9').catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=10').catch(() => {});
   }
   if (cloudEnabled) {
     $('#app').innerHTML = '<div class="authwrap"><div class="card authcard"><div class="logo">F</div>' +
