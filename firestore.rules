@@ -1,0 +1,15 @@
+rules_version = '2';
+
+// قواعد أمان Firestore لنظام محمد فوزي:
+// لا قراءة ولا كتابة إلا لصاحب الحساب نفسه على بياناته shops/{uid}/**
+// كل ما عدا ذلك مرفوض تمامًا.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /shops/{uid}/{document=**} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
