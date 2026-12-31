@@ -1116,7 +1116,22 @@ function renderAuth() {
     '<form id="login-form">' + field('اسم المستخدم', 'username', '', 'text', 'required autocomplete="username"') +
     '<div class="field"><label>كلمة السر</label><div class="passwrap"><input name="password" type="password" required autocomplete="current-password">' +
     '<button type="button" class="toggle-pass">👁</button></div></div>' +
-    '<button class="btn" style="width:100%">دخول</button></form></div></div>';
+    '<button class="btn" style="width:100%">دخول</button>' +
+    (cloudUser ? '<button class="btn ghost" style="width:100%;margin-top:10px" type="button" id="reset-manager">نسيت كلمة سر المدير — تعيين كلمة جديدة بحسابك السحابي</button>' : '') +
+    '</form></div></div>';
+  const rb = $('#reset-manager');
+  if (rb) rb.onclick = async () => {
+    const manager = S.users.find((u) => u.role === 'manager' && u.active);
+    if (!manager) { toast('لا يوجد حساب مدير', true); return; }
+    const p1 = prompt('اكتب كلمة سر جديدة للمدير (6 أحرف على الأقل)');
+    if (!p1 || p1.length < 6) { toast('كلمة السر قصيرة', true); return; }
+    const p2 = prompt('اكتبها مرة تانية للتأكيد');
+    if (p1 !== p2) { toast('الكلمتان غير متطابقتين', true); return; }
+    await setUserPassword(manager, p1);
+    logActivity(S, manager, 'النظام', 'إعادة تعيين كلمة سر المدير بالحساب السحابي', '');
+    save();
+    toast('تم تعيين كلمة سر جديدة — ادخل باسم المستخدم ' + manager.username);
+  };
   $('.toggle-pass').onclick = () => { const i = $('input[name=password]'); i.type = i.type === 'password' ? 'text' : 'password'; };
   $('#login-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -2313,7 +2328,7 @@ document.addEventListener('keydown', (e) => {
     if (user) currentUser = user;
   }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js?v=5').catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=6').catch(() => {});
   }
   if (cloudEnabled) {
     $('#app').innerHTML = '<div class="authwrap"><div class="card authcard"><div class="logo">F</div>' +
