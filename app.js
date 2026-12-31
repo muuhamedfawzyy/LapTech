@@ -1,6 +1,6 @@
 'use strict';
 /* ============================================================
-   نظام إدارة مركز صيانة وبيع لاب توب — كود أصلي لمحمد فوزي
+   نظام إدارة مركز صيانة وبيع لابتوب — كود أصلي لمحمد فوزي
    طبقة منطق نقية (تعمل في المتصفح وNode للاختبار) + واجهة عربية
    ============================================================ */
 
@@ -1096,7 +1096,7 @@ function renderAuth() {
     app.innerHTML = '<div class="authwrap"><div class="card authcard"><div class="logo">F</div>' +
       '<h1>إعداد النظام لأول مرة</h1><p class="sub">بيانات محلك وحساب المدير — تبدأ بقاعدة فارغة تمامًا</p>' +
       '<form id="setup-form">' +
-      field('اسم المحل', 'shopName', '', 'text', 'required placeholder="مثال: فوزي لصيانة وبيع اللاب توب"') +
+      field('اسم المحل', 'shopName', '', 'text', 'required placeholder="مثال: فوزي لصيانة وبيع اللابتوب"') +
       '<div class="grid g2">' + field('الفرع', 'branch') + field('الهاتف', 'phone', '', 'tel') + '</div>' +
       field('العنوان', 'address') +
       '<div class="grid g2">' + field('اسم المدير', 'adminName', 'محمد فوزي', 'text', 'required') +
