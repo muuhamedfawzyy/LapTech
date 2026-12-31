@@ -195,3 +195,8 @@ td.money.sale{color:var(--accent);font-weight:800}
 .prodcell{display:flex;align-items:center;gap:10px}
 .imgrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .imgrow input[type=file]{width:auto}
+
+.month-stat{text-align:right;font:inherit;color:inherit;border:2px solid var(--accent);background:linear-gradient(180deg,#eaf1fe,#fff)}
+button.month-stat{cursor:pointer;width:100%}
+button.month-stat:hover{filter:brightness(1.02)}
+.month-stat .lbl{color:var(--accent);font-weight:800;font-size:14px}
