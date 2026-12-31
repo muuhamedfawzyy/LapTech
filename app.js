@@ -716,9 +716,13 @@ function monthSalesSummary(state, today) {
   const prevTo = prevY + '-' + pad(prevM) + '-' + pad(Math.min(d, prevLast));
   const current = salesReport(state, curFrom, today);
   const previous = salesReport(state, prevFrom, prevTo);
+  const prevFullTo = prevY + '-' + pad(prevM) + '-' + pad(prevLast);
+  const previousFull = salesReport(state, prevFrom, prevFullTo);
   const changePct = previous.totalSales > 0
     ? r2((current.totalSales - previous.totalSales) / previous.totalSales * 100) : null;
-  return { current, previous, changePct, curFrom, prevFrom, prevTo };
+  const MONTHS = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+  return { current, previous, previousFull, changePct, curFrom, prevFrom, prevTo, prevFullTo,
+    currentMonthName: MONTHS[m - 1], previousMonthName: MONTHS[prevM - 1] };
 }
 
 /* ---------- تصدير CSV ---------- */
@@ -1744,14 +1748,18 @@ function viewDashboard(root) {
   const openSO = S.salesOrders.filter((p) => ['draft', 'reserved'].includes(p.status));
   const stat = (lbl, num, hint) => '<div class="card stat"><div class="lbl">' + lbl + '</div><div class="num">' + num + '</div><div class="hint">' + (hint || '') + '</div></div>';
   const pct = monthSum.changePct;
+  const prevFull = monthSum.previousFull;
   const cmp = pct == null
-    ? (repMonth.totalSales > 0 ? 'أول شهر مبيعات' : 'لا مبيعات بعد')
-    : (pct >= 0 ? '▲ ' : '▼ ') + Math.abs(pct) + '% عن نفس الفترة الشهر اللي فات';
+    ? (repMonth.totalSales > 0
+        ? (prevFull.totalSales > 0 ? 'لا مبيعات في نفس الفترة من ' + monthSum.previousMonthName + ' للمقارنة' : 'أول شهر مبيعات')
+        : 'لسه مفيش مبيعات الشهر ده')
+    : (pct >= 0 ? '▲ ' : '▼ ') + Math.abs(pct) + '% عن نفس الفترة من ' + monthSum.previousMonthName;
   const monthTarget = can(currentUser, 'invoices.view') ? 'invoices' : (can(currentUser, 'reports') ? 'reports' : '');
   const monthCard = '<' + (monthTarget ? 'button' : 'div') + ' class="card stat month-stat"' +
     (monthTarget ? ' data-act="goto" data-v="' + monthTarget + '" title="عرض الفواتير"' : '') + '>' +
-    '<div class="lbl">📅 مبيعات الشهر</div><div class="num">' + money(repMonth.totalSales) + '</div>' +
+    '<div class="lbl">📅 مبيعات الشهر الحالي (' + monthSum.currentMonthName + ')</div><div class="num">' + money(repMonth.totalSales) + '</div>' +
     '<div class="hint">' + repMonth.invoicesCount + ' فاتورة · ربح تقديري ' + money(repMonth.grossProfit) + '</div>' +
+    '<div class="hint">الشهر اللي فات (' + monthSum.previousMonthName + '): <b>' + money(prevFull.totalSales) + '</b> — ' + prevFull.invoicesCount + ' فاتورة</div>' +
     '<div class="hint ' + (pct != null && pct < 0 ? 'neg' : 'pos') + '">' + cmp + '</div></' + (monthTarget ? 'button' : 'div') + '>';
   root.innerHTML =
     '<div class="toolbar">' +
@@ -3130,7 +3138,7 @@ document.addEventListener('keydown', (e) => {
     if (user) currentUser = user;
   }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js?v=13').catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=14').catch(() => {});
   }
   if (cloudEnabled) {
     $('#app').innerHTML = '<div class="authwrap"><div class="card authcard"><img class="logo-img auth-logo" src="' + SHOP_LOGO + '" alt="Lap Tec">' +
