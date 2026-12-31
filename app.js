@@ -37,9 +37,18 @@ const PERMISSIONS = {
   technician: ['dashboard','tickets','inventory.view','customers.view'],
   accountant: ['dashboard','invoices','customers','suppliers','purchaseOrders','expenses','reports','activity.view','inventory.view']
 };
+const PERMISSION_LABELS = [
+  ['dashboard', 'لوحة التحكم'], ['pos', 'نقطة البيع'], ['salesOrders', 'أوامر البيع'],
+  ['purchaseOrders', 'أوامر الشراء والموردون'], ['suppliers', 'المحلات الموردة'],
+  ['tickets', 'الصيانة'], ['inventory.view', 'عرض المخزون'], ['invoices.view', 'عرض الفواتير'],
+  ['customers', 'العملاء'], ['expenses', 'المصروفات والخزنة'], ['reports', 'التقارير'],
+  ['employees', 'الموظفون والصلاحيات'], ['activity.view', 'سجل النشاط'],
+  ['trash', 'سلة المحذوفات'], ['settings', 'الإعدادات والنسخ']
+];
 function can(user, perm) {
   if (!user || !user.active) return false;
-  const list = PERMISSIONS[user.role] || [];
+  if (user.role === 'manager') return true;
+  const list = Array.isArray(user.permissions) ? user.permissions : (PERMISSIONS[user.role] || []);
   return list.includes('*') || list.includes(perm) || list.some((p) => perm.startsWith(p + '.'));
 }
 function requirePerm(user, perm) {
@@ -683,7 +692,7 @@ function cloudErrorMessage(code) {
   return map[code] || 'حدث خطأ في الاتصال السحابي — حاول مجددًا';
 }
 
-const Core = { r2, uid, emptyState, ROLES, can, requirePerm, logActivity, nextNumber,
+const Core = { r2, uid, emptyState, ROLES, PERMISSIONS, PERMISSION_LABELS, can, requirePerm, logActivity, nextNumber,
   isCloudEcho, nextSyncVersion, syncDecision, cloudErrorMessage,
   productById, supplierById, customerById, lotsOf, stockQty, reservedQty, availableQty,
   planAllocation, applyAllocation, supplierOwed, supplierStatement, customerBalance,
@@ -1299,6 +1308,7 @@ function viewPOS(root) {
         return (sup ? sup.name : 'مخزون المحل') + ': ' + (l.qtyRemaining - (l.reserved || 0));
       }).join(' · ') : '';
       return '<button class="prod" data-add="' + p.id + '"' + (p.type !== 'service' && avail <= 0 ? ' disabled' : '') + '>' +
+        productThumb(p, 'thumb pos') +
         '<div class="nm">' + esc(p.name) + '</div><div class="pr">' + money(p.salePrice) + '</div>' +
         '<div class="st">' + (p.type === 'service' ? 'خدمة' : 'متاح: ' + avail) + (src ? '<br>' + esc(src) : '') + '</div></button>';
     }).join('') + '</div>'
@@ -1669,13 +1679,15 @@ function viewInventory(root) {
   root.innerHTML = '<div class="toolbar"><button class="btn" data-act="new-product">📦 صنف جديد</button>' +
     '<input id="flt-q" placeholder="بحث بالاسم أو الباركود أو التصنيف" value="' + esc(q) + '">' +
     '<select id="flt-type"><option value="all">منتجات وخدمات</option><option value="product"' + (type === 'product' ? ' selected' : '') + '>منتجات</option><option value="service"' + (type === 'service' ? ' selected' : '') + '>خدمات</option></select>' +
+    '<button class="btn amber" data-act="stock-count">🧮 جرد المخزون</button>' +
     '<button class="btn ghost" data-act="print-labels">🏷 ملصقات باركود</button></div>' +
-    (rows.length ? '<div class="card tblwrap"><table><thead><tr><th>الصنف</th><th>تصنيف</th><th>بيع / تكلفة</th><th>متاح</th><th>دفعات الموردين</th><th>إجراءات</th></tr></thead><tbody>' +
+    (rows.length ? '<div class="card tblwrap"><table><thead><tr><th>الصنف</th><th>تصنيف</th><th>سعر التكلفة</th><th>سعر البيع</th><th>الكمية المتاحة</th><th>دفعات الموردين</th><th>إجراءات</th></tr></thead><tbody>' +
       rows.map((p) => { const avail = availableQty(S, p.id); const lots = lotsOf(S, p.id);
-        return '<tr><td><strong>' + esc(p.name) + '</strong><br><small class="muted">' + esc(p.sku) + (p.location ? ' · ' + esc(p.location) : '') + '</small></td>' +
+        return '<tr><td><div class="prodcell">' + productThumb(p) + '<div><strong>' + esc(p.name) + '</strong><br><small class="muted">' + esc(p.sku) + (p.location ? ' · ' + esc(p.location) : '') + '</small></div></div></td>' +
         '<td>' + esc(p.category) + (p.type === 'service' ? ' <span class="pill blue">خدمة</span>' : '') + '</td>' +
-        '<td class="money">' + money(p.salePrice) + '<br><small class="muted">' + money(p.costPrice) + '</small></td>' +
-        '<td>' + (p.type === 'service' ? '∞' : '<strong class="' + (avail <= (p.lowStock || 0) ? 'neg' : '') + '">' + avail + '</strong>' +
+        '<td class="money cost">' + money(p.costPrice) + '</td>' +
+        '<td class="money sale">' + money(p.salePrice) + '</td>' +
+        '<td>' + (p.type === 'service' ? '<span class="pill blue">خدمة</span>' : '<span class="qty-pill ' + (avail <= (p.lowStock || 0) ? 'low' : 'ok') + '">' + avail + '</span>' +
           (reservedQty(S, p.id) ? '<br><small class="warn">محجوز ' + reservedQty(S, p.id) + '</small>' : '')) + '</td>' +
         '<td class="small">' + (lots.length ? lots.map((l) => { const sup = supplierById(S, l.supplierId);
           return esc(sup ? sup.name : 'مخزون المحل') + ': ' + l.qtyRemaining + ' × ' + money(l.unitCost) + (l.agreement === 'consignment' ? ' (أمانة)' : ''); }).join('<br>') : '<span class="muted">—</span>') + '</td>' +
@@ -1687,8 +1699,37 @@ function viewInventory(root) {
   $('#flt-q').oninput = (e) => { filters.q = e.target.value; page = 1; const v = e.target.value; render(); const i = $('#flt-q'); i.focus(); i.setSelectionRange(v.length, v.length); };
   $('#flt-type').onchange = (e) => { filters.type = e.target.value; page = 1; render(); };
 }
+function productThumb(p, cls) {
+  if (p && p.image) return '<img class="' + (cls || 'thumb') + '" src="' + p.image + '" alt="">';
+  return '<span class="' + (cls || 'thumb') + ' thumb-empty">📦</span>';
+}
+function compressImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const scale = Math.min(1, 320 / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      let quality = 0.8;
+      let dataUrl = canvas.toDataURL('image/jpeg', quality);
+      while (dataUrl.length > 150 * 1024 && quality > 0.35) {
+        quality -= 0.15;
+        dataUrl = canvas.toDataURL('image/jpeg', quality);
+      }
+      if (dataUrl.length > 150 * 1024) reject(new Error('الصورة كبيرة حتى بعد الضغط — جرّب صورة أصغر'));
+      else resolve(dataUrl);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('تعذر قراءة الصورة')); };
+    img.src = url;
+  });
+}
 function productForm(product) {
   const p = product || {};
+  let pendingImage = p.image || null;
   openModal(product ? 'تعديل صنف' : 'صنف جديد',
     field('اسم الصنف', 'name', p.name, 'text', 'required') +
     '<div class="grid g2">' +
@@ -1700,7 +1741,13 @@ function productForm(product) {
     field('سعر التكلفة', 'costPrice', p.costPrice || 0, 'number', 'min="0" step="0.01"') +
     field('حد تنبيه النقص', 'lowStock', p.lowStock != null ? p.lowStock : 2, 'number', 'min="0"') +
     (product ? '' : field('كمية افتتاحية (مخزون المحل)', 'openingQty', 0, 'number', 'min="0"')) +
-    '</div><datalist id="cats">' +
+    '</div>' +
+    '<div class="field"><label>صورة الصنف</label><div class="imgrow">' +
+    '<span id="img-preview">' + productThumb(p, 'thumb big') + '</span>' +
+    '<input type="file" id="img-file" accept="image/*">' +
+    (p.image ? '<button type="button" class="btn danger small" id="img-remove">حذف الصورة</button>' : '') +
+    '</div><small class="muted">الصورة بتتضغط تلقائيًا قبل الحفظ عشان المزامنة تفضل خفيفة.</small></div>' +
+    '<datalist id="cats">' +
     ['لابتوب','شواحن وبطاريات','رامات وهاردات','قطع غيار','شنط وحماية','ماوس وكيبورد وسماعات','إكسسوارات','خدمات']
       .map((c) => '<option value="' + c + '">').join('') + '</datalist>',
     async (d) => {
@@ -1709,7 +1756,7 @@ function productForm(product) {
         throw new Error('الباركود/SKU مستخدم لصنف آخر');
       }
       const vals = { name: d.name, sku, type: d.type, category: d.category || 'أخرى', location: d.location,
-        salePrice: Number(d.salePrice), costPrice: Number(d.costPrice), lowStock: Number(d.lowStock) };
+        salePrice: Number(d.salePrice), costPrice: Number(d.costPrice), lowStock: Number(d.lowStock), image: pendingImage };
       if (product) Object.assign(product, vals);
       else {
         const np = { id: uid(), ...vals, createdAt: nowISO() };
@@ -1723,7 +1770,48 @@ function productForm(product) {
       }
       logActivity(S, currentUser, 'المخزون', product ? 'تعديل صنف' : 'إضافة صنف', d.name);
       toast('تم حفظ الصنف');
-    });
+    }, { onOpen: (form) => {
+      const fileInput = form.querySelector('#img-file');
+      const preview = form.querySelector('#img-preview');
+      fileInput.onchange = async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        try {
+          pendingImage = await compressImageFile(file);
+          preview.innerHTML = '<img class="thumb big" src="' + pendingImage + '" alt="">';
+          toast('تم تجهيز الصورة — احفظ الصنف لتثبيتها');
+        } catch (err) { toast(err.message, true); fileInput.value = ''; }
+      };
+      const removeBtn = form.querySelector('#img-remove');
+      if (removeBtn) removeBtn.onclick = () => {
+        pendingImage = null;
+        preview.innerHTML = '<span class="thumb big thumb-empty">📦</span>';
+        removeBtn.remove();
+      };
+    } });
+}
+function applyStockAdjustment(productId, actual, reason) {
+  const p = productById(S, productId);
+  const current = stockQty(S, productId);
+  const diff = actual - current;
+  if (diff === 0) return 0;
+  if (diff > 0) {
+    S.lots.push({ id: uid(), productId, supplierId: null, poId: null, poNumber: 'تسوية جرد',
+      qtyInitial: diff, qtyRemaining: diff, reserved: 0, soldQty: 0, returnedQty: 0,
+      unitCost: p.costPrice, agreement: 'direct', receivedAt: nowISO() });
+  } else {
+    let need = -diff;
+    const lots = lotsOf(S, productId).slice().reverse();
+    const available = lots.reduce((sum, l) => sum + Math.max(0, l.qtyRemaining - (l.reserved || 0)), 0);
+    if (need > available) throw new Error('لا يمكن إنقاص ' + p.name + ' أكثر من المتاح غير المحجوز');
+    for (const lot of lots) {
+      if (need <= 0) break;
+      const take = Math.min(Math.max(0, lot.qtyRemaining - (lot.reserved || 0)), need);
+      lot.qtyRemaining -= take; need -= take;
+    }
+  }
+  logActivity(S, currentUser, 'المخزون', 'تسوية جرد', p.name + ': ' + current + ' ← ' + actual + (reason ? ' — ' + reason : ''));
+  return diff;
 }
 function adjustStock(productId) {
   const p = productById(S, productId);
@@ -1733,27 +1821,50 @@ function adjustStock(productId) {
     field('الكمية الفعلية بعد الجرد', 'actual', current, 'number', 'min="0"') +
     field('سبب التسوية', 'reason', '', 'text', 'placeholder="جرد دوري، تالف، مفقود..."'),
     async (d) => {
-      const actual = Number(d.actual);
-      const diff = actual - current;
-      if (diff === 0) { toast('لا فرق — الكمية مطابقة'); return; }
-      if (diff > 0) {
-        S.lots.push({ id: uid(), productId, supplierId: null, poId: null, poNumber: 'تسوية جرد',
-          qtyInitial: diff, qtyRemaining: diff, reserved: 0, soldQty: 0, returnedQty: 0,
-          unitCost: p.costPrice, agreement: 'direct', receivedAt: nowISO() });
-      } else {
-        let need = -diff;
-        for (const lot of lotsOf(S, productId).reverse()) {
-          if (need <= 0) break;
-          const take = Math.min(lot.qtyRemaining - (lot.reserved || 0), need);
-          lot.qtyRemaining -= take; need -= take;
-        }
-        if (need > 0) throw new Error('لا يمكن إنقاص أكثر من المتاح غير المحجوز');
-      }
-      logActivity(S, currentUser, 'المخزون', 'تسوية جرد', p.name + ': ' + current + ' ← ' + actual + (d.reason ? ' — ' + d.reason : ''));
-      toast('تمت التسوية');
+      const diff = applyStockAdjustment(productId, Number(d.actual), d.reason);
+      toast(diff === 0 ? 'لا فرق — الكمية مطابقة' : 'تمت التسوية');
     }, { submitText: 'تأكيد التسوية' });
 }
-
+function stockCount() {
+  const products = S.products.filter((p) => !p.deletedAt && p.type === 'product');
+  if (!products.length) { toast('لا منتجات للجرد', true); return; }
+  const rows = products.map((p) => {
+    const sys = stockQty(S, p.id);
+    return '<tr><td><div class="prodcell">' + productThumb(p) + '<div><strong>' + esc(p.name) + '</strong><br><small class="muted">' + esc(p.sku) + '</small></td>' +
+      '<td><span class="qty-pill ok">' + sys + '</span></td>' +
+      '<td><input type="number" min="0" class="count-input" data-id="' + p.id + '" data-sys="' + sys + '" value="' + sys + '"></td>' +
+      '<td class="count-diff" data-diff="' + p.id + '">0</td></tr>';
+  }).join('');
+  openModal('جرد المخزون',
+    '<p class="muted small">اكتب الكمية الفعلية اللي عدّيتها لكل صنف. الفرق بيظهر على طول، ومفيش حاجة هتتطبق غير لما تأكد.</p>' +
+    '<div class="tblwrap countwrap"><table><thead><tr><th>الصنف</th><th>كمية النظام</th><th>الكمية الفعلية</th><th>الفرق</th></tr></thead><tbody>' +
+    rows + '</tbody></table></div>' +
+    field('سبب الجرد', 'reason', 'جرد دوري', 'text'),
+    async (d, form) => {
+      const changes = Array.from(form.querySelectorAll('.count-input'))
+        .map((i) => ({ id: i.dataset.id, sys: Number(i.dataset.sys), actual: Number(i.value) }))
+        .filter((c) => c.actual !== c.sys);
+      if (!changes.length) { toast('الجرد مطابق — لا فروق'); return; }
+      const summary = changes.map((c) => {
+        const p = productById(S, c.id);
+        return p.name + ': ' + c.sys + ' ← ' + c.actual + ' (' + (c.actual - c.sys > 0 ? '+' : '') + (c.actual - c.sys) + ')';
+      }).join('\n');
+      if (!confirm('هيتم تطبيق تسويات الجرد دي:\n' + summary + '\n\nتأكيد؟')) return true;
+      let applied = 0;
+      for (const c of changes) { applyStockAdjustment(c.id, c.actual, d.reason || 'جرد مخزون'); applied++; }
+      logActivity(S, currentUser, 'المخزون', 'جرد مخزون شامل', applied + ' صنف اتعدل');
+      toast('تم تطبيق الجرد على ' + applied + ' صنف');
+    }, { wide: true, submitText: 'تطبيق الجرد', onOpen: (form) => {
+      form.querySelectorAll('.count-input').forEach((input) => {
+        input.oninput = () => {
+          const diff = Number(input.value || 0) - Number(input.dataset.sys);
+          const cell = form.querySelector('[data-diff="' + input.dataset.id + '"]');
+          cell.textContent = (diff > 0 ? '+' : '') + diff;
+          cell.className = 'count-diff ' + (diff === 0 ? '' : diff > 0 ? 'pos' : 'neg');
+        };
+      });
+    } });
+}
 /* ---------- الفواتير ---------- */
 function viewInvoices(root) {
   const q = (filters.q || '').trim();
@@ -1935,28 +2046,48 @@ function viewEmployees(root) {
       '</div></td></tr>').join('') + '</tbody></table></div>';
 }
 function employeeForm(user) {
+  const initialRole = user ? user.role : 'seller';
+  const initialPerms = user && Array.isArray(user.permissions) ? user.permissions : (PERMISSIONS[initialRole] || []);
+  const permBoxes = '<div class="field"><label>الصلاحيات (اختر ما يقدر يعمله بالظبط)</label>' +
+    '<div class="permgrid">' + PERMISSION_LABELS.map(([key, label]) =>
+      '<label class="permitem"><input type="checkbox" name="perm" value="' + key + '"' +
+      (initialPerms.includes('*') || initialPerms.some((p) => p === key || p.startsWith(key + '.') || key.startsWith(p + '.')) ? ' checked' : '') + '> ' + label + '</label>').join('') +
+    '</div><small class="muted">تغيير الدور يعبّي الصلاحيات الافتراضية للدور، وتقدر تعدّلها بعدها. المدير له كل الصلاحيات دائمًا.</small></div>';
   openModal(user ? 'تعديل موظف: ' + user.name : 'موظف جديد',
     field('الاسم', 'name', user ? user.name : '', 'text', 'required') +
     '<div class="grid g2">' + field('اسم المستخدم', 'username', user ? user.username : '', 'text', 'required') +
-    selectField('الدور', 'role', Object.entries(ROLES), user ? user.role : 'seller') + '</div>' +
+    selectField('الدور', 'role', Object.entries(ROLES), initialRole) + '</div>' +
+    permBoxes +
     '<div class="field"><label>' + (user ? 'كلمة سر جديدة (اتركها فارغة للإبقاء)' : 'كلمة السر') + '</label>' +
     '<input name="password" type="password" ' + (user && !user.needsPassword ? '' : 'required') + ' minlength="6"></div>',
-    async (d) => {
+    async (d, form) => {
       if (S.users.some((u) => u.username === d.username && (!user || u.id !== user.id))) throw new Error('اسم المستخدم مستخدم');
+      const chosen = Array.from(form.querySelectorAll('input[name=perm]:checked')).map((i) => i.value);
+      const roleDefaults = PERMISSIONS[d.role] || [];
+      const isDefault = chosen.length === roleDefaults.length && chosen.every((p) => roleDefaults.includes(p));
       if (user) {
         user.name = d.name; user.username = d.username; user.role = d.role;
+        if (d.role === 'manager' || isDefault) delete user.permissions; else user.permissions = chosen;
         if (d.password) { await setUserPassword(user, d.password); user.active = true; }
-        logActivity(S, currentUser, 'الموظفون', 'تعديل موظف', d.name);
+        logActivity(S, currentUser, 'الموظفون', 'تعديل موظف', d.name + ' — صلاحيات: ' + (d.role === 'manager' ? 'الكل' : chosen.length));
       } else {
         const nu = { id: uid(), name: d.name, username: d.username, role: d.role, active: true, createdAt: nowISO() };
+        if (d.role !== 'manager' && !isDefault) nu.permissions = chosen;
         await setUserPassword(nu, d.password);
         S.users.push(nu);
         logActivity(S, currentUser, 'الموظفون', 'إضافة موظف', d.name + ' — ' + ROLES[d.role]);
       }
       toast('تم الحفظ');
-    });
+    }, { wide: true, onOpen: (form) => {
+      const roleSel = form.querySelector('select[name=role]');
+      roleSel.onchange = () => {
+        const defaults = PERMISSIONS[roleSel.value] || [];
+        form.querySelectorAll('input[name=perm]').forEach((box) => {
+          box.checked = defaults.includes('*') || defaults.some((p) => p === box.value || p.startsWith(box.value + '.') || box.value.startsWith(p + '.'));
+        });
+      };
+    } });
 }
-
 /* ---------- سجل النشاط ---------- */
 function viewActivity(root) {
   const q = (filters.q || '').trim();
@@ -2181,6 +2312,7 @@ document.addEventListener('click', (e) => {
       case 'edit-product': productForm(productById(S, id)); break;
       case 'del-product': softDelete('products', 'صنف'); break;
       case 'adjust-stock': adjustStock(id); break;
+      case 'stock-count': stockCount(); break;
       case 'print-labels': {
         const labels = S.products.filter((p) => !p.deletedAt).map((p) =>
           '<div style="display:inline-block;border:1px solid #999;padding:10px;margin:5px;text-align:center;width:180px">' +
@@ -2328,7 +2460,7 @@ document.addEventListener('keydown', (e) => {
     if (user) currentUser = user;
   }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js?v=6').catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=7').catch(() => {});
   }
   if (cloudEnabled) {
     $('#app').innerHTML = '<div class="authwrap"><div class="card authcard"><div class="logo">F</div>' +
