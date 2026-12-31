@@ -916,7 +916,6 @@ function renderCloudAuth(errMsg) {
     '<div class="field"><label>كلمة السر السحابية</label><div class="passwrap"><input name="password" type="password" required minlength="6" autocomplete="current-password">' +
     '<button type="button" class="toggle-pass">👁</button></div></div>' +
     '<button class="btn" style="width:100%" id="cloud-login">دخول سحابي</button>' +
-    '<button class="btn ghost" style="width:100%;margin-top:10px" type="button" id="cloud-register">إنشاء حساب أول مرة</button>' +
     '<button class="btn ghost" style="width:100%;margin-top:10px" type="button" id="cloud-local">متابعة محليًا دون مزامنة</button>' +
     '<p class="small muted" style="margin-top:12px">كلمة السر لا تُحفظ في النظام أبدًا؛ يتحقق منها Firebase مباشرة. ' +
     'استخدم نفس الحساب على الكمبيوتر والموبايل لتصل البيانات نفسها للجهازين.</p></form></div></div>';
@@ -931,15 +930,6 @@ function renderCloudAuth(errMsg) {
     if (!window.firebase) { renderCloudAuth('خدمة المزامنة غير محملة — تحقق من الإنترنت وأعد تحميل الصفحة، أو تابع محليًا'); return; }
     try { await window.firebase.auth().signInWithEmailAndPassword(c.email, c.password); }
     catch (err) { renderCloudAuth(cloudErrorMessage(err && err.code)); }
-  };
-  $('#cloud-register').onclick = async () => {
-    const c = creds();
-    if (!window.firebase) { renderCloudAuth('خدمة المزامنة غير محملة — تحقق من الإنترنت وأعد تحميل الصفحة، أو تابع محليًا'); return; }
-    if (!c.email || c.password.length < 6) { renderCloudAuth('اكتب البريد وكلمة سر من 6 أحرف على الأقل ثم اضغط إنشاء حساب'); return; }
-    try {
-      await window.firebase.auth().createUserWithEmailAndPassword(c.email, c.password);
-      toast('تم إنشاء حسابك السحابي — بيانات هذا الجهاز ستُرفع إليه');
-    } catch (err) { renderCloudAuth(cloudErrorMessage(err && err.code)); }
   };
   $('#cloud-local').onclick = () => { cloudBypass = true; setSyncStatus('local'); render(); };
 }
@@ -2323,7 +2313,7 @@ document.addEventListener('keydown', (e) => {
     if (user) currentUser = user;
   }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js?v=4').catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=5').catch(() => {});
   }
   if (cloudEnabled) {
     $('#app').innerHTML = '<div class="authwrap"><div class="card authcard"><div class="logo">F</div>' +
