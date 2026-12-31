@@ -1,4 +1,4 @@
-const CACHE = 'fawzy-laptop-system-v8';
+const CACHE = 'fawzy-laptop-system-v9';
 const ASSETS = ['./', './index.html', './styles.css', './cloud-config.js', './app.js', './manifest.webmanifest'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
