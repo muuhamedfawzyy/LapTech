@@ -88,6 +88,21 @@ function reservedQty(state, productId) {
     .reduce((s, l) => s + (l.reserved || 0), 0);
 }
 function availableQty(state, productId) { return stockQty(state, productId) - reservedQty(state, productId); }
+/* الكمية المعروضة: المنتج دائمًا برقم؛ الخدمة برقم فقط لو اتشرت من مورد قبل كده
+   (ليها دفعات) فتظهر كميتها الفعلية 1 ثم 0 بعد البيع، والخدمة القديمة بلا دفعات
+   ترجع null فتُعرض «خدمة» من غير رقم مضلل */
+function shownQty(state, product) {
+  if (!product) return null;
+  if (product.type !== 'service') return availableQty(state, product.id);
+  return state.lots.some((l) => l.productId === product.id) ? availableQty(state, product.id) : null;
+}
+/* نص اختيار الصنف الظاهر: الاسم نضيف في الأول، من غير أي أكواد،
+   والكمية بصيغة بسيطة — البحث بالكود شغال من ورا ومش بيظهر */
+function productOptionLabel(state, product) {
+  const sq = shownQty(state, product);
+  if (sq === null) return product.name + ' (خدمة)';
+  return product.name + ' — الكمية: ' + sq + (product.type === 'service' ? ' (خدمة)' : '');
+}
 
 /* تخصيص كمية من دفعات الموردين: دفعة محددة أو FIFO */
 function planAllocation(state, productId, qty, lotId, forReservation) {
@@ -1279,7 +1294,7 @@ function invoiceWhatsAppText(inv, shopName, currency) {
 
 const Core = { r2, uid, emptyState, ROLES, PERMISSIONS, PERMISSION_LABELS, can, requirePerm, logActivity, nextNumber,
   isCloudEcho, nextSyncVersion, syncDecision, cloudErrorMessage,
-  productById, supplierById, customerById, lotsOf, stockQty, reservedQty, availableQty,
+  productById, supplierById, customerById, lotsOf, stockQty, reservedQty, availableQty, shownQty, productOptionLabel,
   planAllocation, applyAllocation, supplierOwed, supplierStatement, customerBalance,
   invoiceTotals, createInvoice, returnInvoice, cancelInvoice,
   createPurchaseOrder, receivePurchaseOrder, cancelPurchaseOrder, purchaseReturn, paySupplier, supplierCreditOrders,
@@ -1811,7 +1826,7 @@ function globalSearch(q) {
   if (!q) { box.classList.add('hidden'); return; }
   const hits = [];
   S.products.filter((p) => !p.deletedAt && (p.name.includes(q) || (p.sku || '').includes(q))).slice(0, 5)
-    .forEach((p) => hits.push(['inventory', '📦 ' + p.name, 'متاح ' + availableQty(S, p.id) + ' — ' + money(p.salePrice)]));
+    .forEach((p) => { const sq = shownQty(S, p); hits.push(['inventory', '📦 ' + p.name, (sq === null ? 'خدمة' : 'متاح ' + sq) + ' — ' + money(p.salePrice)]); });
   S.customers.filter((c) => !c.deletedAt && (c.name.includes(q) || (c.phone || '').includes(q))).slice(0, 4)
     .forEach((c) => hits.push(['customers', '👥 ' + c.name, c.phone || '']));
   S.suppliers.filter((s) => !s.deletedAt && s.name.includes(q)).slice(0, 3)
@@ -1905,7 +1920,7 @@ function viewPOS(root) {
     '<button class="btn ghost" data-act="new-product">+ صنف جديد</button></div>' +
     '<div class="tabs">' + cats.map((c) => '<button data-cat="' + esc(c) + '" class="' + (posCategory === c ? 'active' : '') + '">' + (c === 'all' ? 'الكل' : esc(c)) + '</button>').join('') + '</div>' +
     (items.length ? '<div class="prodgrid">' + items.map((p) => {
-      const avail = p.type === 'service' ? '∞' : availableQty(S, p.id);
+      const avail = shownQty(S, p);
       const lots = lotsOf(S, p.id);
       const src = lots.length ? lots.map((l) => {
         const sup = supplierById(S, l.supplierId);
@@ -1914,7 +1929,7 @@ function viewPOS(root) {
       return '<button class="prod" data-add="' + p.id + '"' + (p.type !== 'service' && avail <= 0 ? ' disabled' : '') + '>' +
         productThumb(p, 'thumb pos') +
         '<div class="nm">' + esc(p.name) + '</div><div class="pr">' + money(p.salePrice) + '</div>' +
-        '<div class="st">' + (p.type === 'service' ? 'خدمة' : 'متاح: ' + avail) + (src ? '<br>' + esc(src) : '') + '</div></button>';
+        '<div class="st">' + (avail === null ? 'خدمة' : 'الكمية: ' + avail + (p.type === 'service' ? ' (خدمة)' : '')) + (src ? '<br>' + esc(src) : '') + '</div></button>';
     }).join('') + '</div>'
     : '<div class="card empty"><div class="big">📦</div>لا أصناف مطابقة — أضف صنفًا جديدًا أو غيّر البحث</div>') +
     '</div>' +
@@ -1927,10 +1942,10 @@ function viewPOS(root) {
     '</div>' +
     '<div id="cart-lines">' + (cart.length ? cart.map((c, i) => {
       const p = productById(S, c.productId);
-      const lots = p && p.type !== 'service' ? lotsOf(S, p.id) : [];
+      const lots = p ? lotsOf(S, p.id) : [];
       return '<div class="cartline"><div><strong>' + esc(p ? p.name : '') + '</strong>' +
         (lots.length > 1 ? '<select data-cart-lot="' + i + '" style="margin-top:4px;padding:4px"><option value="">المصدر: الأقدم أولًا (FIFO)</option>' +
-          lots.map((l) => { const sup = supplierById(S, l.supplierId); return '<option value="' + l.id + '"' + (c.lotId === l.id ? ' selected' : '') + '>' + esc(sup ? sup.name : 'مخزون المحل') + ' — متاح ' + (l.qtyRemaining - (l.reserved || 0)) + '</option>'; }).join('') + '</select>'
+          lots.map((l) => { const sup = supplierById(S, l.supplierId); return '<option value="' + l.id + '"' + (c.lotId === l.id ? ' selected' : '') + '>' + esc(sup ? sup.name : 'مخزون المحل') + ' — الكمية: ' + (l.qtyRemaining - (l.reserved || 0)) + '</option>'; }).join('') + '</select>'
         : lots.length === 1 ? '<div class="small muted">المصدر: ' + esc((supplierById(S, lots[0].supplierId) || {}).name || 'مخزون المحل') + '</div>' : '') +
         '</div>' +
         '<input type="number" min="1" value="' + c.qty + '" data-cart-qty="' + i + '" title="الكمية">' +
@@ -2019,10 +2034,7 @@ function productOptionsHTML(query, keepId) {
   for (const p of list) (groups[p.category || 'أخرى'] = groups[p.category || 'أخرى'] || []).push(p);
   return Object.keys(groups).map((cat) =>
     '<optgroup label="' + esc(cat) + '">' + groups[cat].map((p) => {
-      const info = p.type === 'service'
-        ? 'خدمة' + (stockQty(S, p.id) ? ' · متبقي من المورد ' + stockQty(S, p.id) : '')
-        : 'متاح ' + availableQty(S, p.id);
-      return '<option value="' + p.id + '">' + esc(p.name) + ' — ' + esc(p.sku || '') + ' (' + info + ')</option>';
+      return '<option value="' + p.id + '">' + esc(productOptionLabel(S, p)) + '</option>';
     }).join('') + '</optgroup>').join('');
 }
 function lineEditorHTML(kind) {
@@ -2158,13 +2170,22 @@ function newPurchaseOrder() {
     '<div class="grid g2">' +
     selectField('المحل المورد', 'supplierId', S.suppliers.filter((s) => !s.deletedAt).map((s) => [s.id, s.name])) +
     selectField('الدفع', 'paymentType', [['cash','كاش — يُدفع للمورد عند الاستلام'],['credit','آجل — مستحق على المورد']]) +
+    selectField('الاستلام', 'receiveMode', [['now','استلام فوري — الكمية تدخل المخزون دلوقتي'],['later','حفظ الأمر بس — الاستلام بعدين والكمية لسه ما دخلتش المخزون']]) +
     field('ميعاد متوقع', 'expectedDate', '', 'date') +
     field('خصم على الأمر', 'discount', 0, 'number', 'min="0" step="0.01"') +
     '</div>' + lineEditorHTML('po') + field('ملاحظة', 'note'),
     async (d, form) => {
+      const lines = readLines(form);
+      if (d.receiveMode === 'now' && !can(currentUser, 'purchaseOrders.receive'))
+        throw new Error('ليس لديك صلاحية الاستلام — اختر «حفظ الأمر بس» أو اطلب صلاحية الاستلام');
       const po = createPurchaseOrder(S, currentUser, { supplierId: d.supplierId, paymentType: d.paymentType,
-        expectedDate: d.expectedDate, discount: Number(d.discount), note: d.note, lines: readLines(form) });
-      toast('تم إنشاء أمر شراء ' + po.number);
+        expectedDate: d.expectedDate, discount: Number(d.discount), note: d.note, lines });
+      if (d.receiveMode === 'now') {
+        receivePurchaseOrder(S, currentUser, po.id, lines.map((l, i) => ({ lineIndex: i, qty: l.qty })), 0);
+        toast('تم إنشاء أمر شراء ' + po.number + ' واستلامه — الكمية دخلت المخزون');
+      } else {
+        toast('تم حفظ أمر شراء ' + po.number + ' من غير استلام — الكمية لسه ما دخلتش المخزون، دوس «استلام» لما البضاعة توصلك');
+      }
     }, { wide: true, submitText: 'إنشاء أمر الشراء', onOpen: (f) => wireLineEditor(f, 'po') });
 }
 function receivePO(poId) {
@@ -2532,11 +2553,12 @@ function viewInventory(root) {
     '<button class="btn ghost" data-act="print-labels">🏷 ملصقات باركود</button></div>' +
     (rows.length ? '<div class="card tblwrap"><table><thead><tr><th>الصنف</th><th>تصنيف</th><th>سعر التكلفة</th><th>سعر البيع</th><th>الكمية المتاحة</th><th>دفعات الموردين</th><th>إجراءات</th></tr></thead><tbody>' +
       rows.map((p) => { const avail = availableQty(S, p.id); const lots = lotsOf(S, p.id);
-        return '<tr><td><div class="prodcell">' + productThumb(p) + '<div><strong>' + esc(p.name) + '</strong><br><small class="muted">' + esc(p.sku) + (p.location ? ' · ' + esc(p.location) : '') + '</small></div></div></td>' +
+        return '<tr><td><div class="prodcell">' + productThumb(p) + '<div><strong>' + esc(p.name) + '</strong>' + (p.location ? '<br><small class="muted">' + esc(p.location) + '</small>' : '') + '</div></div></td>' +
         '<td>' + esc(p.category) + (p.type === 'service' ? ' <span class="pill blue">خدمة</span>' : '') + '</td>' +
         '<td class="money cost">' + money(p.costPrice) + '</td>' +
         '<td class="money sale">' + money(p.salePrice) + '</td>' +
-        '<td>' + (p.type === 'service' ? '<span class="pill blue">خدمة</span>' : '<span class="qty-pill ' + (avail <= (p.lowStock || 0) ? 'low' : 'ok') + '">' + avail + '</span>' +
+        '<td>' + (shownQty(S, p) === null ? '<span class="pill blue">خدمة</span>' : '<span class="qty-pill ' + (p.type !== 'service' && avail <= (p.lowStock || 0) ? 'low' : 'ok') + '">' + avail + '</span>' +
+          (p.type === 'service' ? ' <span class="pill blue">خدمة</span>' : '') +
           (reservedQty(S, p.id) ? '<br><small class="warn">محجوز ' + reservedQty(S, p.id) + '</small>' : '')) + '</td>' +
         '<td class="small">' + (lots.length ? lots.map((l) => { const sup = supplierById(S, l.supplierId);
           return esc(sup ? sup.name : 'مخزون المحل') + ': ' + l.qtyRemaining + ' × ' + money(l.unitCost) + (l.agreement === 'consignment' ? ' (أمانة قديم)' : l.paymentType === 'cash' ? ' (كاش)' : ''); }).join('<br>') : '<span class="muted">—</span>') + '</td>' +
@@ -2687,7 +2709,7 @@ function stockCount() {
   if (!products.length) { toast('لا منتجات للجرد', true); return; }
   const rows = products.map((p) => {
     const sys = stockQty(S, p.id);
-    return '<tr><td><div class="prodcell">' + productThumb(p) + '<div><strong>' + esc(p.name) + '</strong><br><small class="muted">' + esc(p.sku) + '</small></td>' +
+    return '<tr><td><div class="prodcell">' + productThumb(p) + '<div><strong>' + esc(p.name) + '</strong></div></td>' +
       '<td><span class="qty-pill ok">' + sys + '</span></td>' +
       '<td><input type="number" min="0" class="count-input" data-id="' + p.id + '" data-sys="' + sys + '" value="' + sys + '"></td>' +
       '<td class="count-diff" data-diff="' + p.id + '">0</td></tr>';
