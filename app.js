@@ -152,8 +152,9 @@ function supplierStatement(state, supplierId) {
     byProduct[key].remaining += lot.qtyRemaining;
   }
   const ledger = state.supplierLedger.filter((e) => e.supplierId === supplierId);
-  const due = ledger.filter((e) => e.amount > 0).reduce((s, e) => s + e.amount, 0);
-  const paid = -ledger.filter((e) => e.amount < 0).reduce((s, e) => s + e.amount, 0);
+  const due = ledger.filter((e) => e.amount > 0 && e.type !== 'payment-refund').reduce((s, e) => s + e.amount, 0);
+  const paid = -ledger.filter((e) => e.amount < 0).reduce((s, e) => s + e.amount, 0)
+    - ledger.filter((e) => e.type === 'payment-refund').reduce((s, e) => s + e.amount, 0);
   return { items: Object.values(byProduct), ledger, totalDue: r2(due), totalPaid: r2(paid), balance: r2(due - paid) };
 }
 
@@ -330,7 +331,9 @@ function createPurchaseOrder(state, user, input) {
   });
   const po = {
     id: uid(), number: nextNumber(state, 'purchaseOrder'), date: todayStr(), at: nowISO(),
-    supplierId: input.supplierId, agreement: input.agreement || 'direct',
+    supplierId: input.supplierId,
+    agreement: input.agreement === 'consignment' ? 'consignment' : 'direct',
+    paymentType: input.agreement === 'consignment' ? null : (input.paymentType === 'cash' ? 'cash' : 'credit'),
     status: input.status === 'draft' ? 'draft' : 'sent', lines,
     discount: r2(input.discount || 0), paid: 0, expectedDate: input.expectedDate || '', note: input.note || '',
     createdBy: user.name
@@ -361,7 +364,7 @@ function receivePurchaseOrder(state, user, poId, receipts, paidNow) {
     state.lots.push({
       id: uid(), productId: p.line.productId, supplierId: po.supplierId, poId: po.id, poNumber: po.number,
       qtyInitial: p.qty, qtyRemaining: p.qty, reserved: 0, soldQty: 0, returnedQty: 0,
-      unitCost: p.line.unitCost, agreement: po.agreement, receivedAt: nowISO()
+      unitCost: p.line.unitCost, agreement: po.agreement, paymentType: po.paymentType || null, receivedAt: nowISO()
     });
     const product = productById(state, p.line.productId);
     if (product) product.costPrice = p.line.unitCost;
@@ -369,10 +372,13 @@ function receivePurchaseOrder(state, user, poId, receipts, paidNow) {
   if (po.agreement === 'direct') {
     addSupplierLedger(state, po.supplierId, 'purchase', receivedValue, po.number, 'استلام أمر شراء ' + po.number);
   }
-  if (paidNow > 0) {
-    po.paid = r2(po.paid + paidNow);
-    addSupplierLedger(state, po.supplierId, 'payment', -paidNow, po.number, 'دفعة أمر شراء ' + po.number);
-    addCashMove(state, user, 'out', paidNow, 'دفعة مورد ' + po.number, 'cash');
+  // كاش: قيمة الجزء المستلم تُدفع للمورد بالكامل تلقائيًا عند الاستلام
+  const payAmount = po.paymentType === 'cash' ? r2(receivedValue) : (paidNow > 0 ? r2(paidNow) : 0);
+  if (payAmount > 0) {
+    po.paid = r2(po.paid + payAmount);
+    addSupplierLedger(state, po.supplierId, 'payment', -payAmount, po.number,
+      (po.paymentType === 'cash' ? 'دفع كاش عند الاستلام ' : 'دفعة أمر شراء ') + po.number);
+    addCashMove(state, user, 'out', payAmount, 'دفعة مورد ' + po.number, 'cash');
   }
   const allReceived = po.lines.every((l) => l.qtyReceived >= l.qtyOrdered);
   const anyReceived = po.lines.some((l) => l.qtyReceived > 0);
@@ -389,6 +395,51 @@ function cancelPurchaseOrder(state, user, poId) {
   logActivity(state, user, 'المشتريات', 'إلغاء أمر شراء', po.number);
   return po;
 }
+/* أوامر المورد الآجلة (والمباشرة القديمة): إجمالي المستلم، المدفوع، المتبقي — الأقدم أولًا */
+function supplierCreditOrders(state, supplierId) {
+  return state.purchaseOrders
+    .filter((po) => po.supplierId === supplierId && po.status !== 'cancelled' && po.agreement !== 'consignment')
+    .map((po) => {
+      const gross = po.lines.reduce((x, l) => x + l.qtyOrdered * l.unitCost, 0);
+      const receivedGross = po.lines.reduce((x, l) => x + l.qtyReceived * l.unitCost, 0);
+      const returnedValue = state.lots.filter((l) => l.poId === po.id)
+        .reduce((x, l) => x + (l.purchaseReturnedQty || 0) * l.unitCost, 0);
+      const due = r2(receivedGross - returnedValue - (gross > 0 ? (po.discount || 0) * receivedGross / gross : 0));
+      return { poId: po.id, number: po.number, date: po.date, paymentType: po.paymentType || 'credit',
+        total: po.total, due, paid: r2(po.paid || 0), remaining: r2(Math.max(0, due - (po.paid || 0))) };
+    })
+    .filter((o) => o.due > 0 || o.remaining > 0);
+}
+/* دفع للمورد: يخصم فورًا من اللي عليك، مخصصًا على الأوامر الآجلة الأقدم أولًا */
+function paySupplier(state, user, supplierId, amount, method, date) {
+  requirePerm(user, 'suppliers');
+  const sup = supplierById(state, supplierId);
+  if (!sup) throw new Error('مورد غير موجود');
+  const amt = r2(amount);
+  if (!(amt > 0)) throw new Error('اكتب مبلغ دفع صحيح أكبر من صفر');
+  const owed = supplierOwed(state, supplierId);
+  if (owed <= 0) throw new Error('لا يوجد مستحق على هذا المورد — اللي عليك صفر');
+  if (amt > owed) throw new Error('المبلغ أكبر من المتبقي المستحق للمورد (' + owed + ') — ادفع المتبقي بس');
+  let left = amt; const allocations = [];
+  for (const o of supplierCreditOrders(state, supplierId)) {
+    if (left <= 0) break;
+    if (o.remaining <= 0) continue;
+    const take = r2(Math.min(left, o.remaining));
+    const po = state.purchaseOrders.find((p) => p.id === o.poId);
+    po.paid = r2((po.paid || 0) + take);
+    allocations.push({ poId: o.poId, number: o.number, amount: take });
+    left = r2(left - take);
+  }
+  const ref = allocations.map((a) => a.number).join('، ');
+  addSupplierLedger(state, supplierId, 'payment', -amt, ref, 'دفعة للمورد' + (ref ? ' — تخصيص: ' + ref : ''));
+  addCashMove(state, user, 'out', amt, 'دفعة مورد ' + sup.name, method || 'cash');
+  if (date) {
+    const mv = state.cashMoves[state.cashMoves.length - 1]; if (mv) mv.date = date;
+    const le = state.supplierLedger[state.supplierLedger.length - 1]; if (le) le.at = date + 'T12:00:00.000Z';
+  }
+  logActivity(state, user, 'الموردون', 'دفع لمورد', sup.name + ' — ' + amt + '، المتبقي عليك ' + supplierOwed(state, supplierId));
+  return { amount: amt, allocations, remainingOwed: supplierOwed(state, supplierId) };
+}
 /* مرتجع شراء للمورد من دفعة محددة */
 function purchaseReturn(state, user, lotId, qty, reason) {
   requirePerm(user, 'purchaseOrders.return');
@@ -397,7 +448,15 @@ function purchaseReturn(state, user, lotId, qty, reason) {
   if (!(qty > 0) || qty > lot.qtyRemaining - (lot.reserved || 0)) throw new Error('كمية مرتجع الشراء تتجاوز المتاح من الدفعة');
   lot.qtyRemaining -= qty; lot.purchaseReturnedQty = (lot.purchaseReturnedQty || 0) + qty;
   if (lot.agreement === 'direct' && lot.supplierId) {
-    addSupplierLedger(state, lot.supplierId, 'purchase-return', -(qty * lot.unitCost), lot.poNumber || '', 'مرتجع شراء' + (reason ? ' — ' + reason : ''));
+    const value = r2(qty * lot.unitCost);
+    addSupplierLedger(state, lot.supplierId, 'purchase-return', -value, lot.poNumber || '', 'مرتجع شراء' + (reason ? ' — ' + reason : ''));
+    if (lot.paymentType === 'cash') {
+      // كان مدفوعًا كاش: الفلوس ترجع للخزنة وينقص مدفوع الأمر، فلا مستحق ولا رصيد سالب
+      addSupplierLedger(state, lot.supplierId, 'payment-refund', value, lot.poNumber || '', 'استرداد مرتجع شراء كاش ' + (lot.poNumber || ''));
+      addCashMove(state, user, 'in', value, 'استرداد مرتجع شراء ' + (lot.poNumber || ''), 'cash');
+      const po = state.purchaseOrders.find((p) => p.id === lot.poId);
+      if (po) po.paid = r2(Math.max(0, po.paid - value));
+    }
   }
   logActivity(state, user, 'المشتريات', 'مرتجع شراء', 'كمية ' + qty + (reason ? ' — ' + reason : ''));
   return lot;
@@ -493,9 +552,8 @@ function reviewScannedInvoice(parsed, thumb, rawText, errorMsg) {
       suppliers.map((s) => '<option value="' + s.id + '"' + (s.id === parsed.supplierId ? ' selected' : '') + '>' + esc(s.name) + '</option>').join('') +
       '</select><input id="scan-supplier-name" value="' + esc(parsed.supplierName || '') + '" placeholder="اسم المورد الجديد" style="margin-top:5px;' +
       (parsed.supplierId ? 'display:none' : '') + '"></div>' +
-    selectField('نوع الاتفاق', 'scanAgreement', [['direct', 'شراء مباشر — المستحق عند الاستلام'], ['consignment', 'أمانة — المستحق عند البيع']]) +
+    selectField('الدفع', 'scanPaymentType', [['cash', 'كاش — يُدفع للمورد عند الاستلام'], ['credit', 'آجل — مستحق على المورد']]) +
     selectField('بعد التأكيد', 'scanMode', [['receive', 'استلام الآن وزيادة المخزون'], ['draft', 'حفظ كمسودة دون استلام']]) +
-    field('مدفوع الآن للمورد (عند الاستلام)', 'scanPaid', 0, 'number', 'min="0" step="0.01"') +
     '</div>' +
     '<div class="tblwrap"><table><thead><tr><th>الصنف</th><th>الكمية</th><th>سعر التكلفة</th><th>سعر البيع</th><th>إجمالي البند</th><th></th></tr></thead>' +
     '<tbody id="scan-rows">' + rows.map(rowHTML).join('') + '</tbody></table></div>' +
@@ -548,14 +606,13 @@ function reviewScannedInvoice(parsed, thumb, rawText, errorMsg) {
         return { productId: pid, qty: r.qty, unitCost: r.unitCost };
       });
       const po = createPurchaseOrder(S, currentUser, {
-        supplierId, agreement: form.querySelector('[name=scanAgreement]').value,
+        supplierId, paymentType: form.querySelector('[name=scanPaymentType]').value,
         status: mode === 'draft' ? 'draft' : 'sent', note: 'من فاتورة شراء مصورة', lines });
       const attach = form.querySelector('#scan-attach');
       if (thumb && attach && attach.checked) po.invoiceImage = thumb;
       if (mode === 'receive') {
         receivePurchaseOrder(S, currentUser, po.id,
-          po.lines.map((l, i) => ({ lineIndex: i, qty: l.qtyOrdered })),
-          Number(form.querySelector('[name=scanPaid]').value || 0));
+          po.lines.map((l, i) => ({ lineIndex: i, qty: l.qtyOrdered })), 0);
         toast('تم إنشاء أمر شراء ' + po.number + ' واستلامه وزاد المخزون');
       } else {
         toast('تم حفظ أمر شراء ' + po.number + ' كمسودة دون استلام');
@@ -1225,7 +1282,7 @@ const Core = { r2, uid, emptyState, ROLES, PERMISSIONS, PERMISSION_LABELS, can, 
   productById, supplierById, customerById, lotsOf, stockQty, reservedQty, availableQty,
   planAllocation, applyAllocation, supplierOwed, supplierStatement, customerBalance,
   invoiceTotals, createInvoice, returnInvoice, cancelInvoice,
-  createPurchaseOrder, receivePurchaseOrder, cancelPurchaseOrder, purchaseReturn,
+  createPurchaseOrder, receivePurchaseOrder, cancelPurchaseOrder, purchaseReturn, paySupplier, supplierCreditOrders,
   createProductQuick, generateSku, selectableProducts,
   createSalesOrder, confirmSalesOrder, cancelSalesOrder, deliverSalesOrder,
   addCashMove, cashBalance, salesReport, monthSalesSummary, toCSV, validateMigration, importMigration,
@@ -2082,10 +2139,10 @@ function viewPurchaseOrders(root) {
   root.innerHTML = '<div class="toolbar"><button class="btn" data-act="new-po">🛒 أمر شراء جديد</button>' +
     '<button class="btn green" data-act="scan-po">📷 تصوير فاتورة شراء</button>' +
     '<span class="muted small">الاستلام يزيد المخزون بدفعات مرتبطة بالمورد، والبيع يخصم منها تلقائيًا</span></div>' +
-    (rows.length ? '<div class="card tblwrap"><table><thead><tr><th>رقم</th><th>المورد</th><th>الاتفاق</th><th>بنود</th><th>إجمالي</th><th>مدفوع</th><th>حالة</th><th>إجراءات</th></tr></thead><tbody>' +
+    (rows.length ? '<div class="card tblwrap"><table><thead><tr><th>رقم</th><th>المورد</th><th>الدفع</th><th>بنود</th><th>إجمالي</th><th>مدفوع</th><th>حالة</th><th>إجراءات</th></tr></thead><tbody>' +
       rows.map((po) => { const sup = supplierById(S, po.supplierId); return '<tr><td>' + po.number + '<br><small class="muted">' + po.date + '</small>' +
         (po.invoiceImage ? '<br><img src="' + po.invoiceImage + '" alt="صورة الفاتورة" style="width:54px;height:54px;object-fit:cover;border-radius:8px;margin-top:5px">' : '') + '</td>' +
-        '<td>' + esc(sup ? sup.name : '—') + '</td><td>' + (po.agreement === 'consignment' ? '<span class="pill amber">أمانة</span>' : '<span class="pill blue">شراء مباشر</span>') + '</td>' +
+        '<td>' + esc(sup ? sup.name : '—') + '</td><td>' + (po.agreement === 'consignment' ? '<span class="pill amber">أمانة (قديم)</span>' : po.paymentType === 'cash' ? '<span class="pill green">كاش</span>' : '<span class="pill blue">آجل</span>') + '</td>' +
         '<td>' + po.lines.map((l) => esc(l.name) + ' ' + l.qtyReceived + '/' + l.qtyOrdered).join('<br>') + '</td>' +
         '<td class="money">' + money(po.total) + '</td><td class="money">' + money(po.paid) + '</td><td>' + pill(po.status) + '</td>' +
         '<td><div class="row">' +
@@ -2100,12 +2157,12 @@ function newPurchaseOrder() {
   openModal('أمر شراء جديد',
     '<div class="grid g2">' +
     selectField('المحل المورد', 'supplierId', S.suppliers.filter((s) => !s.deletedAt).map((s) => [s.id, s.name])) +
-    selectField('نوع الاتفاق', 'agreement', [['direct','شراء مباشر — المستحق عند الاستلام'],['consignment','أمانة — المستحق عند البيع']]) +
+    selectField('الدفع', 'paymentType', [['cash','كاش — يُدفع للمورد عند الاستلام'],['credit','آجل — مستحق على المورد']]) +
     field('ميعاد متوقع', 'expectedDate', '', 'date') +
     field('خصم على الأمر', 'discount', 0, 'number', 'min="0" step="0.01"') +
     '</div>' + lineEditorHTML('po') + field('ملاحظة', 'note'),
     async (d, form) => {
-      const po = createPurchaseOrder(S, currentUser, { supplierId: d.supplierId, agreement: d.agreement,
+      const po = createPurchaseOrder(S, currentUser, { supplierId: d.supplierId, paymentType: d.paymentType,
         expectedDate: d.expectedDate, discount: Number(d.discount), note: d.note, lines: readLines(form) });
       toast('تم إنشاء أمر شراء ' + po.number);
     }, { wide: true, submitText: 'إنشاء أمر الشراء', onOpen: (f) => wireLineEditor(f, 'po') });
@@ -2118,10 +2175,14 @@ function receivePO(poId) {
       '<div><strong>' + esc(l.name) + '</strong><div class="small muted">مطلوب ' + l.qtyOrdered + ' · مستلم ' + l.qtyReceived + ' · تكلفة ' + money(l.unitCost) + '</div></div>' +
       '<div class="field"><label>كمية الاستلام الآن</label><input name="recv_' + i + '" type="number" min="0" max="' + (l.qtyOrdered - l.qtyReceived) + '" value="' + (l.qtyOrdered - l.qtyReceived) + '"></div>' +
       '<div class="field"><label>المتبقي بعدها</label><input disabled value="' + (l.qtyOrdered - l.qtyReceived) + '"></div></div>').join('') +
-    field('مدفوع الآن للمورد', 'paidNow', 0, 'number', 'min="0" step="0.01"'),
+    (po.paymentType === 'cash'
+      ? '<div class="alert green">أمر كاش: قيمة الجزء المستلم هتتدفع للمورد بالكامل تلقائيًا وتتخصم من الخزنة.</div>'
+      : po.agreement === 'consignment'
+        ? '<div class="alert amber">أمر أمانة قديم: المستحق يثبت عند البيع زي ما هو.</div>'
+        : '<div class="alert">أمر آجل: قيمة المستلم هتثبت مستحقًا على المورد، والدفع بعدين من شاشة المورد.</div>'),
     async (d) => {
       const receipts = po.lines.map((l, i) => ({ lineIndex: i, qty: Number(d['recv_' + i] || 0) }));
-      receivePurchaseOrder(S, currentUser, poId, receipts, Number(d.paidNow || 0));
+      receivePurchaseOrder(S, currentUser, poId, receipts, 0);
       toast('تم الاستلام وزاد المخزون بدفعة مرتبطة بالمورد');
     }, { wide: true, submitText: 'تأكيد الاستلام' });
 }
@@ -2351,7 +2412,14 @@ function supplierStatementModal(supId) {
   openModal('كشف حساب: ' + sup.name,
     '<div class="grid g3"><div class="card stat"><div class="lbl">إجمالي المستحق</div><div class="num">' + money(st.totalDue) + '</div></div>' +
     '<div class="card stat"><div class="lbl">المدفوع</div><div class="num">' + money(st.totalPaid) + '</div></div>' +
-    '<div class="card stat"><div class="lbl">المتبقي له</div><div class="num">' + money(st.balance) + '</div></div></div>' +
+    '<div class="card stat"><div class="lbl">المتبقي عليك</div><div class="num">' + money(st.balance) + '</div></div></div>' +
+    (st.balance > 0 ? '<div class="row" style="margin:8px 0"><button class="btn green" data-act="supplier-pay" data-id="' + supId + '">💸 دفع للمورد — يخصم من اللي عليك على طول</button></div>' : '') +
+    '<h4>أوامر الشراء: الإجمالي والمدفوع والمتبقي</h4>' +
+    '<div class="tblwrap"><table><thead><tr><th>أمر</th><th>الدفع</th><th>إجمالي</th><th>مدفوع</th><th>متبقي</th></tr></thead><tbody>' +
+    (supplierCreditOrders(S, supId).length ? supplierCreditOrders(S, supId).map((o) =>
+      '<tr><td>' + o.number + '<br><small class="muted">' + o.date + '</small></td><td>' + (o.paymentType === 'cash' ? 'كاش' : 'آجل') + '</td>' +
+      '<td class="money">' + money(o.total) + '</td><td class="money">' + money(o.paid) + '</td><td class="money"><strong>' + money(o.remaining) + '</strong></td></tr>').join('')
+      : '<tr><td colspan="5" class="muted">لا أوامر شراء مستلمة بعد</td></tr>') + '</tbody></table></div>' +
     '<h4>بضاعته عندنا (الكمية تُخصم تلقائيًا عند كل بيع)</h4>' +
     '<div class="tblwrap"><table><thead><tr><th>الصنف</th><th>مشتراة</th><th>مباعة</th><th>مرتجعة</th><th>متبقية</th></tr></thead><tbody>' + itemsRows + '</tbody></table></div>' +
     '<h4>حركات الحساب</h4><div class="tblwrap"><table><thead><tr><th>تاريخ</th><th>بيان</th><th>مرجع</th><th>مبلغ</th></tr></thead><tbody>' +
@@ -2471,7 +2539,7 @@ function viewInventory(root) {
         '<td>' + (p.type === 'service' ? '<span class="pill blue">خدمة</span>' : '<span class="qty-pill ' + (avail <= (p.lowStock || 0) ? 'low' : 'ok') + '">' + avail + '</span>' +
           (reservedQty(S, p.id) ? '<br><small class="warn">محجوز ' + reservedQty(S, p.id) + '</small>' : '')) + '</td>' +
         '<td class="small">' + (lots.length ? lots.map((l) => { const sup = supplierById(S, l.supplierId);
-          return esc(sup ? sup.name : 'مخزون المحل') + ': ' + l.qtyRemaining + ' × ' + money(l.unitCost) + (l.agreement === 'consignment' ? ' (أمانة)' : ''); }).join('<br>') : '<span class="muted">—</span>') + '</td>' +
+          return esc(sup ? sup.name : 'مخزون المحل') + ': ' + l.qtyRemaining + ' × ' + money(l.unitCost) + (l.agreement === 'consignment' ? ' (أمانة قديم)' : l.paymentType === 'cash' ? ' (كاش)' : ''); }).join('<br>') : '<span class="muted">—</span>') + '</td>' +
         '<td><div class="row"><button class="btn ghost small" data-act="edit-product" data-id="' + p.id + '">تعديل</button>' +
         (p.type === 'product' ? '<button class="btn ghost small" data-act="adjust-stock" data-id="' + p.id + '">جرد</button>' : '') +
         '<button class="btn danger small" data-act="del-product" data-id="' + p.id + '">حذف</button></div></td></tr>'; }).join('') +
@@ -3099,17 +3167,15 @@ document.addEventListener('click', (e) => {
       case 'supplier-pay': {
         const sup = supplierById(S, id);
         openModal('دفع للمورد: ' + sup.name,
-          '<p>المستحق الحالي: <strong>' + money(supplierOwed(S, id)) + '</strong></p>' +
+          '<p>المتبقي عليك دلوقتي: <strong>' + money(supplierOwed(S, id)) + '</strong> — الدفع هيتخصم منه على طول، على أوامر الشراء الآجلة الأقدم أولًا.</p>' +
+          '<div class="grid g2">' +
           field('المبلغ', 'amount', '', 'number', 'min="0" step="0.01" required') +
-          selectField('طريقة الدفع', 'method', PAYMENT_METHODS.slice(0, 4)),
+          field('التاريخ', 'date', todayStr(), 'date') +
+          selectField('طريقة الدفع', 'method', PAYMENT_METHODS.slice(0, 4)) + '</div>',
           async (d) => {
-            const amt = Number(d.amount);
-            if (!(amt > 0)) throw new Error('مبلغ غير صحيح');
-            addSupplierLedger(S, id, 'payment', -amt, '', 'دفعة للمورد');
-            addCashMove(S, currentUser, 'out', amt, 'دفعة مورد ' + sup.name, d.method);
-            logActivity(S, currentUser, 'الموردون', 'دفع لمورد', sup.name + ' — ' + amt);
-            toast('تم تسجيل الدفعة');
-          }); break; }
+            const res = paySupplier(S, currentUser, id, Number(d.amount), d.method, d.date);
+            toast('تم الدفع ' + money(res.amount) + ' — المتبقي عليك ' + money(res.remainingOwed));
+          }, { submitText: 'تأكيد الدفع' }); break; }
       case 'new-ticket': ticketForm(null); break;
       case 'edit-ticket': ticketForm(S.tickets.find((t) => t.id === id)); break;
       case 'invoice-ticket': invoiceTicket(id); break;
