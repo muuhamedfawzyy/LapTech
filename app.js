@@ -93,7 +93,6 @@ function availableQty(state, productId) { return stockQty(state, productId) - re
 function planAllocation(state, productId, qty, lotId, forReservation) {
   const product = productById(state, productId);
   if (!product) throw new Error('صنف غير موجود');
-  if (product.type === 'service') return [];
   let lots = lotsOf(state, productId);
   if (lotId) {
     lots = lots.filter((l) => l.id === lotId);
@@ -109,7 +108,9 @@ function planAllocation(state, productId, qty, lotId, forReservation) {
     plan.push({ lotId: lot.id, supplierId: lot.supplierId, qty: take, unitCost: lot.unitCost, agreement: lot.agreement });
     need -= take;
   }
-  if (need > 0) throw new Error('الكمية المتاحة من «' + product.name + '» لا تكفي (المتاح ' + (qty - need) + ' من ' + qty + ')');
+  // الخدمة بلا مخزون أصلًا: إن اشترينا منها كمية من مورد تُخصم من دفعته أولًا،
+  // وما زاد عن المتبقي من الدفعة يُباع عاديًا دون خصم (خدمة غير محدودة).
+  if (need > 0 && product.type !== 'service') throw new Error('الكمية المتاحة من «' + product.name + '» لا تكفي (المتاح ' + (qty - need) + ' من ' + qty + ')');
   return plan;
 }
 function applyAllocation(state, allocations, direction) {
@@ -185,9 +186,9 @@ function createInvoice(state, user, input) {
     const allocations = l.allocations && l.allocations.length
       ? l.allocations
       : planAllocation(state, l.productId, qty, l.lotId, false);
-    const cost = allocations.length
-      ? r2(allocations.reduce((s, a) => s + a.qty * a.unitCost, 0) / qty)
-      : (product.costPrice || 0);
+    const allocQty = allocations.reduce((s, a) => s + a.qty, 0);
+    const cost = r2((allocations.reduce((s, a) => s + a.qty * a.unitCost, 0) +
+      Math.max(0, qty - allocQty) * (product.costPrice || 0)) / qty);
     return { productId: product.id, name: product.name, type: product.type, qty,
       price: r2(l.price != null ? l.price : product.salePrice), cost, allocations, returnedQty: 0 };
   });
@@ -274,6 +275,46 @@ function cancelInvoice(state, user, invoiceId, reason) {
   invoice.status = 'cancelled'; invoice.balance = 0;
   logActivity(state, user, 'المبيعات', 'إلغاء فاتورة', invoice.number + (reason ? ' — ' + reason : ''));
   return invoice;
+}
+
+/* ---------- تكويد صنف جديد في لحظتها (من داخل أمر الشراء) ---------- */
+function generateSku(state) {
+  let sku;
+  do { sku = 'SKU-' + uid().slice(0, 6).toUpperCase(); }
+  while (state.products.some((p) => !p.deletedAt && (p.sku || '').toLowerCase() === sku.toLowerCase()));
+  return sku;
+}
+/* إنشاء صنف/خدمة جديد فورًا دون مغادرة أمر الشراء.
+   الصلاحية: من يقدر يعمل أمر شراء يقدر يكوّد بندًا جديدًا فيه. */
+function createProductQuick(state, user, input) {
+  requirePerm(user, 'purchaseOrders');
+  const name = String((input && input.name) || '').trim();
+  if (!name) throw new Error('اكتب اسم البند الجديد');
+  const type = input.type === 'service' ? 'service' : 'product';
+  const salePrice = Number(input.salePrice || 0);
+  const costPrice = Number(input.costPrice || 0);
+  if (!(salePrice >= 0) || !(costPrice >= 0)) throw new Error('أسعار غير صحيحة للبند الجديد');
+  const dupName = state.products.find((p) => !p.deletedAt && normalizeName(p.name) === normalizeName(name));
+  if (dupName) throw new Error('يوجد بند بنفس الاسم أصلًا: «' + dupName.name + '» — اختره من القائمة بدل تكراره');
+  const sku = String(input.sku || '').trim() || generateSku(state);
+  const dupSku = state.products.find((p) => !p.deletedAt && (p.sku || '').toLowerCase() === sku.toLowerCase());
+  if (dupSku) throw new Error('الكود ' + sku + ' مستخدم أصلًا للبند «' + dupSku.name + '» — غيّر الكود');
+  const product = { id: uid(), name, sku, type,
+    category: String(input.category || '').trim() || (type === 'service' ? 'خدمات' : 'أخرى'),
+    location: String(input.location || ''), salePrice: r2(salePrice), costPrice: r2(costPrice),
+    lowStock: type === 'service' ? 0 : 2, image: null, createdAt: nowISO() };
+  state.products.push(product);
+  logActivity(state, user, 'المخزون', 'تكويد بند جديد من أمر شراء', name + ' (' + sku + ')');
+  return product;
+}
+/* كل الأصناف القابلة للاختيار في الشراء/البيع: منتجات وخدمات بكل التصنيفات، مع بحث */
+function selectableProducts(state, query) {
+  const q = normalizeName(query || '');
+  return state.products.filter((p) => !p.deletedAt &&
+    (!q || normalizeName(p.name).includes(q) || normalizeName(p.sku || '').includes(q) ||
+      normalizeName(p.category || '').includes(q)))
+    .slice().sort((a, b) => (a.category || '').localeCompare(b.category || '', 'ar') ||
+      a.name.localeCompare(b.name, 'ar'));
 }
 
 /* ---------- أوامر الشراء ---------- */
@@ -1185,6 +1226,7 @@ const Core = { r2, uid, emptyState, ROLES, PERMISSIONS, PERMISSION_LABELS, can, 
   planAllocation, applyAllocation, supplierOwed, supplierStatement, customerBalance,
   invoiceTotals, createInvoice, returnInvoice, cancelInvoice,
   createPurchaseOrder, receivePurchaseOrder, cancelPurchaseOrder, purchaseReturn,
+  createProductQuick, generateSku, selectableProducts,
   createSalesOrder, confirmSalesOrder, cancelSalesOrder, deliverSalesOrder,
   addCashMove, cashBalance, salesReport, monthSalesSummary, toCSV, validateMigration, importMigration,
   exportBackup, importBackup, normalizeDigits, normalizeName, matchByName, parseInvoiceText, normalizeWhatsAppPhone, invoiceWhatsAppText,
@@ -1807,7 +1849,7 @@ function viewPOS(root) {
     '<div class="tabs">' + cats.map((c) => '<button data-cat="' + esc(c) + '" class="' + (posCategory === c ? 'active' : '') + '">' + (c === 'all' ? 'الكل' : esc(c)) + '</button>').join('') + '</div>' +
     (items.length ? '<div class="prodgrid">' + items.map((p) => {
       const avail = p.type === 'service' ? '∞' : availableQty(S, p.id);
-      const lots = p.type === 'service' ? [] : lotsOf(S, p.id);
+      const lots = lotsOf(S, p.id);
       const src = lots.length ? lots.map((l) => {
         const sup = supplierById(S, l.supplierId);
         return (sup ? sup.name : 'مخزون المحل') + ': ' + (l.qtyRemaining - (l.reserved || 0));
@@ -1908,31 +1950,121 @@ function savePOS(print) {
 }
 
 /* ---------- محرر بنود ---------- */
+function productOptionsHTML(query, keepId) {
+  // كل الأصناف: منتجات وخدمات بكل التصنيفات — لا استبعاد لأي نوع
+  let list = selectableProducts(S, query);
+  if (keepId && !list.some((p) => p.id === keepId)) {
+    const keep = productById(S, keepId);
+    if (keep && !keep.deletedAt) list = [keep, ...list];
+  }
+  if (!list.length) return '<option value="">— لا أصناف مطابقة للبحث —</option>';
+  const groups = {};
+  for (const p of list) (groups[p.category || 'أخرى'] = groups[p.category || 'أخرى'] || []).push(p);
+  return Object.keys(groups).map((cat) =>
+    '<optgroup label="' + esc(cat) + '">' + groups[cat].map((p) => {
+      const info = p.type === 'service'
+        ? 'خدمة' + (stockQty(S, p.id) ? ' · متبقي من المورد ' + stockQty(S, p.id) : '')
+        : 'متاح ' + availableQty(S, p.id);
+      return '<option value="' + p.id + '">' + esc(p.name) + ' — ' + esc(p.sku || '') + ' (' + info + ')</option>';
+    }).join('') + '</optgroup>').join('');
+}
 function lineEditorHTML(kind) {
-  const products = S.products.filter((p) => !p.deletedAt && p.type === 'product');
-  const opts = products.map((p) => '<option value="' + p.id + '">' + esc(p.name) + ' (متاح ' + availableQty(S, p.id) + ')</option>').join('');
   const priceLabel = kind === 'po' ? 'تكلفة الوحدة' : 'سعر البيع';
-  return '<div class="line-editor"><strong>البنود</strong><div id="lines"></div>' +
-    '<button type="button" class="btn ghost small" id="add-line">+ إضافة بند</button>' +
+  const cats = [...new Set(['لابتوب','شواحن وبطاريات','رامات وهاردات','قطع غيار','شنط وحماية',
+    'ماوس وكيبورد وسماعات','إكسسوارات','خدمات','أخرى',
+    ...S.products.filter((p) => !p.deletedAt).map((p) => p.category).filter(Boolean)])];
+  const newItemPanel = kind !== 'po' ? '' :
+    '<button type="button" class="btn green small" id="new-item-toggle" style="margin-inline-start:8px">➕ بند جديد — تكويده الآن</button>' +
+    '<div id="new-item-panel" class="hidden" style="border:1px dashed var(--line,#cbd5e1);border-radius:12px;padding:12px;margin-top:10px">' +
+    '<strong>بند جديد يُكوَّد الآن ويُضاف لأمر الشراء مباشرة</strong>' +
+    '<div class="grid g2" style="margin-top:8px">' +
+    '<div class="field"><label>اسم البند</label><input id="ni-name" type="text" placeholder="مثال: ملء أحبار HP"></div>' +
+    '<div class="field"><label>النوع</label><select id="ni-type">' +
+    '<option value="product">منتج بمخزون</option><option value="service">خدمة بلا مخزون</option></select></div>' +
+    '<div class="field"><label>التصنيف</label><input id="ni-category" type="text" list="po-cats" placeholder="إكسسوارات، خدمات..."></div>' +
+    '<div class="field"><label>الكود SKU (تلقائي — قابل للتعديل)</label><input id="ni-sku" type="text" dir="ltr"></div>' +
+    '<div class="field"><label>تكلفة الوحدة عند المورد</label><input id="ni-cost" type="number" min="0" step="0.01" value="0"></div>' +
+    '<div class="field"><label>سعر البيع</label><input id="ni-sale" type="number" min="0" step="0.01" value="0"></div>' +
+    '<div class="field"><label>الكمية في أمر الشراء</label><input id="ni-qty" type="number" min="1" value="1"></div>' +
+    '</div>' +
+    '<div class="row" style="margin-top:8px"><button type="button" class="btn green small" id="ni-save">حفظ البند وإضافته لأمر الشراء</button>' +
+    '<button type="button" class="btn ghost small" id="ni-cancel">إلغاء</button></div>' +
+    '<datalist id="po-cats">' + cats.map((c) => '<option value="' + esc(c) + '">').join('') + '</datalist></div>';
+  return '<div class="line-editor"><strong>البنود</strong>' +
+    '<div class="field" style="margin:6px 0"><input id="line-search" type="text" ' +
+    'placeholder="🔍 بحث في الأصناف بالاسم أو الكود أو التصنيف (منتجات وخدمات)"></div>' +
+    '<div id="lines"></div>' +
+    '<button type="button" class="btn ghost small" id="add-line">+ إضافة بند</button>' + newItemPanel +
     '<template id="line-tpl"><div class="line-row">' +
-    '<div class="field"><label>الصنف</label><select class="l-product">' + opts + '</select></div>' +
+    '<div class="field"><label>الصنف</label><select class="l-product">' + productOptionsHTML('') + '</select></div>' +
     '<div class="field"><label>الكمية</label><input class="l-qty" type="number" min="1" value="1"></div>' +
     '<div class="field"><label>' + priceLabel + '</label><input class="l-price" type="number" min="0" step="0.01" value="0"></div>' +
     '<button type="button" class="btn danger small l-del">✕</button></div></template></div>';
 }
 function wireLineEditor(form, kind) {
   const linesBox = $('#lines', form);
-  const addRow = () => {
+  const search = $('#line-search', form);
+  const refreshOptions = () => {
+    $$('.l-product', form).forEach((sel) => {
+      const cur = sel.value;
+      sel.innerHTML = productOptionsHTML(search ? search.value : '', cur);
+      if (cur) sel.value = cur;
+    });
+  };
+  if (search) search.oninput = refreshOptions;
+  const addRow = (productId, qty, price) => {
     const tpl = $('#line-tpl', form);
     linesBox.appendChild(tpl.content.cloneNode(true));
     const row = linesBox.lastElementChild;
-    const sel = $('.l-product', row), price = $('.l-price', row);
-    const syncPrice = () => { const p = productById(S, sel.value); if (p) price.value = kind === 'po' ? p.costPrice : p.salePrice; };
-    sel.onchange = syncPrice; syncPrice();
+    const sel = $('.l-product', row), priceInput = $('.l-price', row);
+    sel.innerHTML = productOptionsHTML(search ? search.value : '', productId);
+    const syncPrice = () => { const p = productById(S, sel.value); if (p) priceInput.value = kind === 'po' ? p.costPrice : p.salePrice; };
+    sel.onchange = syncPrice;
+    if (productId) sel.value = productId;
+    if (qty != null) $('.l-qty', row).value = qty;
+    if (price != null) priceInput.value = price; else syncPrice();
     $('.l-del', row).onclick = () => row.remove();
+    return row;
   };
-  $('#add-line', form).onclick = addRow;
+  $('#add-line', form).onclick = () => addRow();
   addRow();
+  // تكويد بند جديد من داخل أمر الشراء دون مغادرته أو فقدان ما كُتب فيه
+  const toggle = $('#new-item-toggle', form);
+  if (toggle) {
+    const panel = $('#new-item-panel', form);
+    const skuInput = $('#ni-sku', form);
+    const openPanel = () => {
+      panel.classList.remove('hidden');
+      if (!skuInput.value) skuInput.value = generateSku(S);
+      $('#ni-name', form).focus();
+    };
+    toggle.onclick = () => panel.classList.contains('hidden') ? openPanel() : panel.classList.add('hidden');
+    $('#ni-cancel', form).onclick = () => panel.classList.add('hidden');
+    panel.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); $('#ni-save', form).click(); }
+    });
+    $('#ni-save', form).onclick = () => {
+      try {
+        const cost = Number($('#ni-cost', form).value || 0);
+        const sale = Number($('#ni-sale', form).value || 0);
+        const qty = Number($('#ni-qty', form).value || 1);
+        if (!(qty > 0)) throw new Error('كمية غير صحيحة للبند الجديد');
+        const product = createProductQuick(S, currentUser, {
+          name: $('#ni-name', form).value, type: $('#ni-type', form).value,
+          category: $('#ni-category', form).value, sku: skuInput.value,
+          costPrice: cost, salePrice: sale || cost
+        });
+        save(); // يُحفظ التكويد فورًا حتى لو أُلغي أمر الشراء بعدها
+        refreshOptions();
+        addRow(product.id, qty, cost);
+        $('#ni-name', form).value = ''; $('#ni-category', form).value = '';
+        $('#ni-cost', form).value = 0; $('#ni-sale', form).value = 0; $('#ni-qty', form).value = 1;
+        skuInput.value = generateSku(S);
+        panel.classList.add('hidden');
+        toast('تم تكويد «' + product.name + '» (' + product.sku + ') وإضافته لأمر الشراء');
+      } catch (err) { toast(err.message, true); }
+    };
+  }
 }
 function readLines(form) {
   return $$('.line-row', form).map((row) => ({
@@ -1964,7 +2096,7 @@ function viewPurchaseOrders(root) {
 }
 function newPurchaseOrder() {
   if (!S.suppliers.some((s) => !s.deletedAt)) { toast('أضف محلًا موردًا أولًا من قسم المحلات الموردة', true); view = 'suppliers'; render(); return; }
-  if (!S.products.some((p) => !p.deletedAt && p.type === 'product')) { toast('أضف صنفًا في المخزون أولًا', true); return; }
+  // لا شرط على وجود أصناف: يمكن تكويد بند جديد من داخل أمر الشراء نفسه
   openModal('أمر شراء جديد',
     '<div class="grid g2">' +
     selectField('المحل المورد', 'supplierId', S.suppliers.filter((s) => !s.deletedAt).map((s) => [s.id, s.name])) +
@@ -2407,6 +2539,10 @@ function productForm(product) {
       const sku = (d.sku || '').trim() || ('SKU-' + uid().slice(0, 6).toUpperCase());
       if (S.products.some((x) => !x.deletedAt && x.sku === sku && (!product || x.id !== product.id))) {
         throw new Error('الباركود/SKU مستخدم لصنف آخر');
+      }
+      if (S.products.some((x) => !x.deletedAt && normalizeName(x.name) === normalizeName(d.name) &&
+          (!product || x.id !== product.id))) {
+        throw new Error('يوجد بند بنفس الاسم أصلًا — عدّله بدل تكراره');
       }
       const vals = { name: d.name, sku, type: d.type, category: d.category || 'أخرى', location: d.location,
         salePrice: Number(d.salePrice), costPrice: Number(d.costPrice), lowStock: Number(d.lowStock), image: pendingImage };
@@ -3138,7 +3274,7 @@ document.addEventListener('keydown', (e) => {
     if (user) currentUser = user;
   }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js?v=14').catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=15').catch(() => {});
   }
   if (cloudEnabled) {
     $('#app').innerHTML = '<div class="authwrap"><div class="card authcard"><img class="logo-img auth-logo" src="' + SHOP_LOGO + '" alt="Lap Tec">' +
